@@ -207,6 +207,8 @@ foreach.areas->.r(.r out ids;way(r.r)(47.6061999,-122.3321001,90.0000000,-122.33
 
 Every convenience query declares `[maxsize:268435456]` (256 MiB) in its settings line. Overpass reserves a query's declared maxsize, not what it uses, and its dispatcher admits a query only while that fits in half the space no other query has claimed; the omitted default of 536870912 bytes was refused as "probably too busy" under load where the same query declaring 256 MiB was admitted in about a second. Overpass charges the sets a query holds, never its prints, so the geometry prints below cost only the small sets they select: under 1 MiB as measured.
 
+**Antimeridian crossings.** Overpass can miss tiles where `around` extends beyond ±180°. When the circle reaches the antimeridian, the query applies the same filters to the opposite side of the box, using all longitudes when the clip spans them. It prints the native matches first, then a `nearby_extra` separator and the box matches left after subtracting the native set. Both sets share the geometry prints. Only the extra records need a distance check, so a center-only retry cannot discard a native match whose outline reaches the circle. If a distance is unavailable, `notice` counts the unchecked candidates separately from confirmed matches, including on an empty page.
+
 Everything after the record print feeds `distance_meters` and never reaches the output or the cache. After the `nearby_nearest` separator comes every matched way clipped to a box holding the circle, then each matched relation as a bare header followed by its member ways and nodes that touch that box; after `nearby_strip`, the area elements whose boundary crosses the meridian north of the point, clipped to that strip, relations again as header plus member ways. Relations go through their member ways because Overpass clips a relation's own `out geom(box)` by vertex — a member segment crossing the box with both ends outside prints as `null` — while a way print keeps every segment that touches the box. A nodes-only query ends at `out center tags;`. The geometry prints read the matched set as `.matched`: the union's own name when relations are searched, otherwise a copy of `_` taken after the print with `(._;)->.matched;`.
 
 **Containing areas.** `around` selects a way or relation only when part of its outline lies inside the radius, so an area holding the point whose edges lie farther out — the park or city the point is in — never matched. When ways or relations are searched, the query opens with `is_in(lat,lon)->.inside;` and the union gains one `pivot` line per searched way or relation type carrying the same tag chain. In Overpass 0.7.57 through 0.7.62, the version `overpass-api.de` runs, `is_in` returns every closed way covering the point, computed from the way data whatever its tags, plus the areas holding it in the area database, whose rules (`src/rules/areas.osm3s`) build areas from relations alone: named multipolygons and boundaries, `admin_level` plus `name`, and postal codes. So `way(pivot.inside)` reaches any closed way around the point and `relation(pivot.inside)` only the relations those rules index. A match through the arm is measured like any other, so an area containing the point reads 0 m, the nearest any match can be. On a page ranked by center after the geometry response passed the read ceiling, it reads its bounding-box center's distance like every way and relation there, which the center-ranked `notice` discloses. `is_in` runs before the union, never inside it: a union collects every sub-statement's result, redirected or not, so inside it every area and closed way covering the point would match whatever its tags. No node is an area, so a nodes-only query sends no `is_in` and its text is unchanged from 0.7.0. A query that read the area database carries `timestamp_areas_base` in its response, which the tool reports as `areasTimestamp`.
@@ -348,8 +350,8 @@ the exhausted page — empty after `exclude_place_ids` — carries no token.
 That page is a success with `total: 0` and a `notice`: `No matches remain for "<effectiveQuery>" once the N excluded IDs are dropped. If they came from earlier pages of this query, paging is complete: stop rather than rewriting the query.` (`ID is` and `it came` for one). `exclude_place_ids` is a general drop list, so the server cannot tell a finished walk from a query that matched nothing but the excluded IDs, and the notice does not call the query correct. The notice and the truncation guidance render on `content[]` through `renderNoticeMarkdown`, declared as `enrichmentTrailer.notice.render`: each line is quoted on its own and escaped, so a query such as `*a*` or `<b>` reads back as written from a CommonMark parse of the quote, while `structuredContent.notice` stays as composed.
 
 A walk's request URL grows by one ref per excluded result, and the instance caps its
-length: the public one answers a 700-ref walk with HTTP 414. That fails as
-`request_too_long`, not retried, with a hint to narrow the query and start it over without
+length. The public instance answers a 700-ref walk with HTTP 414. Once any automatic
+language fallbacks are out of the URL, a 414 fails as `request_too_long` with a hint to narrow the query and start it over without
 `exclude_place_ids`: a narrower query that resends the accumulated list is refused the same
 way. There is no pre-request cap, since the ceiling belongs to the configured instance.
 
@@ -441,9 +443,9 @@ errors: [
     reason: 'request_too_long',
     code: JsonRpcErrorCode.InvalidParams,
     severity: 'notice',
-    when: 'Nominatim returned HTTP 414: the request URL, which grows with every exclude_place_ids entry, is longer than the instance accepts.',
+    when: 'Nominatim returned HTTP 414 because the request URL was too long. Each exclude_place_ids entry increases its length.',
     retryable: false,
-    recovery: 'This Nominatim instance cannot page the query any further, and the identical request is refused identically. Narrow the search — a more specific query, countrycodes, a bounded viewbox, layer, or featureType — and start it over without exclude_place_ids, since the accumulated list alone keeps the URL too long.',
+    recovery: 'Shorten long query fields or the language list. For a long paging walk, narrow the search with a more specific query, countrycodes, a bounded viewbox, layer, or featureType and start over without exclude_place_ids.',
   },
   {
     reason: 'rate_limited',
@@ -496,7 +498,13 @@ z.union([
   .describe('Language for names. Default: the local OSM language.')
 ```
 
-A part is `*` or a tag with a two- or three-letter primary subtag in any case, then the POSIX and ICU spelling of a script and a region: an optional `_` script of four letters in title case (`zh_Hant`), then an optional `_` region of two uppercase letters or three digits (`en_US`, `es_419`), in the order ICU writes them (`zh_Hant_TW`); then lowercase `_` suffixes (`ja_rm`), then `-` subtags of letters, digits, and `_`, with an optional `;q=` weight of 0 or 1 plus decimals. Spaces, empty parts (`en,,de`), a `-` subtag that is empty or holds a `_` (`en-`, `en-US_x`, which Nominatim answers from the part before the first `-`), and a blank value are accepted, and the handler drops a blank before the request is built. `*` is accepted although Nominatim drops it: the wildcard asks for any language, which is the local name Nominatim falls back to. A language name (`English`), a malformed token (`!!`, `x-default`), a POSIX encoding or modifier suffix (`en_US.UTF-8`, `sr_RS@latin`), a `_` script or region in the wrong case or length (`en_Us`, `zh_HANT`, `en_USA`, `en_4190`), a malformed weight (`en;q=.5`), and a list holding one unreadable part beside a readable one (`en,!!`, `English,en`) are rejected as `invalid_arguments` before any request: `Expected a language tag with a two- or three-letter primary subtag ("en", "zh-Hant", "en_US", "ja_rm"), or a comma-separated list of them, each optionally weighted ("fr;q=0.8"); a language name ("English") or an encoding or modifier suffix ("en_US.UTF-8", "sr_RS@latin") is not one.` Nominatim drops a part it cannot read and answers HTTP 200 in the local language, so nothing upstream says the preference was lost. `toNominatimLanguage` in `nominatim-service.ts` rewrites each part for `accept-language` on `/search`, `/reverse`, and `/lookup`: an `_` script and `_` region right after the primary subtag take a `-` first, so each value is forwarded as its hyphen spelling is (`en_US` → `en-US`, `EN_US` → `en-US`, `zh_Hant_TW` → `zh-Hant-TW`, `es_419` → `es`); the primary subtag is lowercased, a four-letter subtag right after it that is an ISO 15924 script code is title-cased as OSM name keys spell it, and the tag is cut before its first `-` subtag carrying a digit (`EN` → `en`, `sr-latn` → `sr-Latn`, `es-419` → `es`, `en-001;q=0.8` → `en;q=0.8`, `de-CH-1996` → `de-CH`); weights, spacing, empty parts, `*`, a lowercase `_` suffix (`ja_rm`, `en_us`), and the case of every other subtag go as given: a region, a variant, and four letters that are no script (`roa-tara`, which OSM keys in lowercase). A well-formed tag an object has no name for (`ko_rm`, `eng`) is still answered silently without that language, and jsonv2 does not report which language was applied.
+A part is `*` or a tag with a two- or three-letter primary subtag in any case, then the POSIX and ICU spelling of a script and a region: an optional `_` script of four letters in title case (`zh_Hant`), then an optional `_` region of two uppercase letters or three digits (`en_US`, `es_419`), in the order ICU writes them (`zh_Hant_TW`); then lowercase `_` suffixes (`ja_rm`), then `-` subtags of letters, digits, and `_`, with an optional `;q=` weight of 0 or 1 plus decimals. Spaces, empty parts (`en,,de`), a `-` subtag that is empty or holds a `_` (`en-`, `en-US_x`, which Nominatim answers from the part before the first `-`), and a blank value are accepted, and the handler drops a blank before the request is built. `*` is accepted although Nominatim drops it: the wildcard asks for any language, which is the local name Nominatim falls back to. A language name (`English`), a malformed token (`!!`, `x-default`), a POSIX encoding or modifier suffix (`en_US.UTF-8`, `sr_RS@latin`), a `_` script or region in the wrong case or length (`en_Us`, `zh_HANT`, `en_USA`, `en_4190`), a malformed weight (`en;q=.5`), and a list holding one unreadable part beside a readable one (`en,!!`, `English,en`) are rejected as `invalid_arguments` before any request: `Expected a language tag with a two- or three-letter primary subtag ("en", "zh-Hant", "en_US", "ja_rm"), or a comma-separated list of them, each optionally weighted ("fr;q=0.8"); a language name ("English") or an encoding or modifier suffix ("en_US.UTF-8", "sr_RS@latin") is not one.` Nominatim drops a part it cannot read and answers HTTP 200 in the local language, so nothing upstream says the preference was lost.
+
+`toNominatimLanguage` rewrites each part for `accept-language` on `/search`, `/reverse`, and `/lookup`: an `_` script and `_` region right after the primary subtag take a `-` first, so each value is forwarded as its hyphen spelling is (`en_US` → `en-US`, `EN_US` → `en-US`, `zh_Hant_TW` → `zh-Hant-TW,zh-Hant,zh`, `es_419` → `es`); the primary subtag is lowercased, a four-letter subtag right after it that is an ISO 15924 script code is title-cased as OSM name keys spell it, and the tag is cut before its first `-` subtag carrying a digit (`EN` → `en`, `sr-latn` → `sr-Latn`, `es-419` → `es`, `en-001;q=0.8` → `en;q=0.8`, `de-CH-1996` → `de-CH`); weights, spacing, empty parts, `*`, a lowercase `_` suffix (`ja_rm`, `en_us`), and the case of every other subtag go as given: a region, a variant, and four letters that are no script (`roa-tara`, which OSM keys in lowercase). A well-formed tag an object has no name for (`ko_rm`, `eng`) is still answered silently without that language, and jsonv2 does not report which language was applied.
+
+Nominatim sorts preferences by descending weight, breaking ties in input order. For a tag it cannot match, it tries the primary language directly unless the list already contains that primary. This skips `name:sr-Latn` on a request for `sr-Latn-RS`. The service therefore supplies `sr-Latn-RS,sr-Latn,sr` at the original weight. Keeping the regional tag first preserves exact matches. An explicit script or primary keeps its position and weight, and an earlier preference for the same language keeps its own primary fallback.
+
+If Nominatim refuses the expanded URL with HTTP 414, the service sends the normalized preferences without the generated additions. Both requests share one pacer and deadline. The cache holds the result and the fallback decision so `languageNotice` reaches both output surfaces even on a cache hit. A 414 with no additions left fails as `request_too_long` on all three tools.
 
 **Output:**
 
@@ -547,6 +555,14 @@ errors: [
     recovery: 'Read the parameter Nominatim named in the message and correct that value before calling again — the identical request is refused identically, so retrying unchanged cannot succeed.',
   },
   {
+    reason: 'request_too_long',
+    code: JsonRpcErrorCode.InvalidParams,
+    severity: 'notice',
+    when: 'Nominatim returned HTTP 414 because the request URL was too long.',
+    retryable: false,
+    recovery: 'Shorten the language list or use a Nominatim instance that accepts longer URLs.',
+  },
+  {
     reason: 'rate_limited',
     code: JsonRpcErrorCode.ServiceUnavailable,
     when: 'Nominatim returned HTTP 429, or HTTP 200 with a throttle document in place of JSON — the one request per second policy was exceeded',
@@ -556,7 +572,7 @@ errors: [
   {
     reason: 'upstream_error',
     code: JsonRpcErrorCode.ServiceUnavailable,
-    when: 'Nominatim returned a non-2xx status other than 400 or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out',
+    when: 'Nominatim returned a non-2xx status other than 400, 414, or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out',
     retryable: true,
     recovery: 'Retry after a short delay. If it persists, verify OSM_NOMINATIM_BASE_URL points at a working Nominatim endpoint — a 404 usually means the base URL is wrong — and check whether the instance is up.',
   },
@@ -617,6 +633,14 @@ errors: [
     recovery: 'Read the parameter Nominatim named in the message and correct that value before calling again — the identical request is refused identically, so retrying unchanged cannot succeed.',
   },
   {
+    reason: 'request_too_long',
+    code: JsonRpcErrorCode.InvalidParams,
+    severity: 'notice',
+    when: 'Nominatim returned HTTP 414 because the request URL was too long.',
+    retryable: false,
+    recovery: 'Shorten the language list or use a Nominatim instance that accepts longer URLs.',
+  },
+  {
     reason: 'rate_limited',
     code: JsonRpcErrorCode.ServiceUnavailable,
     when: 'Nominatim returned HTTP 429, or HTTP 200 with a throttle document in place of JSON — the one request per second policy was exceeded',
@@ -626,7 +650,7 @@ errors: [
   {
     reason: 'upstream_error',
     code: JsonRpcErrorCode.ServiceUnavailable,
-    when: 'Nominatim returned a non-2xx status other than 400 or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out',
+    when: 'Nominatim returned a non-2xx status other than 400, 414, or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out',
     retryable: true,
     recovery: 'Retry after a short delay. If it persists, verify OSM_NOMINATIM_BASE_URL points at a working Nominatim endpoint — a 404 usually means the base URL is wrong — and check whether the instance is up.',
   },
@@ -1115,7 +1139,7 @@ Both 5xx reasons go through `ctx.fail` with the status fields as data, as on `op
 
 **Overpass returns element order, not proximity order.** `openstreetmap_query_nearby` computes `distance_meters` to each feature's nearest point and sorts nearest-first before applying `offset` and `limit`, with unmeasured elements last. `openstreetmap_query_bbox` retains upstream order (nodes, then ways, then relations, each by ascending OSM id) unless `sort_by` ranks the match set by a tag's numeric value first.
 
-**`distance_meters` edge cases.** Overpass's `around` measures on a 40,000 km circumference while `distance_meters` uses the 6,371 km mean-radius sphere, so a feature Overpass matched at the edge of `radius_meters` can report up to 0.075% past it (37 m at 50 km). Overpass also measures `around` to the great-circle arc of each segment, while `distance_meters`, the clip boxes, and ray parity use the straight lat/lon segment; the two part only on segments tens of kilometres long (a maritime boundary), where the distance can exceed `radius_meters` by the gap between arc and chord (122 m for a point 1.8 m from the arc of a 74 km east–west segment at 48.3°N), or be omitted when the chord misses the circle's box. A closed ring that is not an area by convention but carries no `area=no` (a roundabout tagged only `highway`) reads 0 for a point it encloses. Near the antimeridian, longitudes are folded to the side nearest the point, and the clip box is written west > east as Overpass reads it; a point exactly on ±180° counts no segment beyond it, since OSM splits everything there. A circle reaching a pole spans every longitude; containment of a polygon enclosing a pole follows its lat/lon outline, as it does for every OSM consumer.
+**`distance_meters` edge cases.** Overpass's `around` measures on a 40,000 km circumference while `distance_meters` uses the 6,371 km mean-radius sphere, so a feature Overpass matched at the edge of `radius_meters` can report up to 0.075% past it (37 m at 50 km). Overpass also measures `around` to the great-circle arc of each segment, while `distance_meters`, the clip boxes, and ray parity use the straight lat/lon segment; the two part only on segments tens of kilometres long (a maritime boundary), where the distance can exceed `radius_meters` by the gap between arc and chord (122 m for a point 1.8 m from the arc of a 74 km east–west segment at 48.3°N), or be omitted when the chord misses the circle's box. A closed ring that is not an area by convention but carries no `area=no` (a roundabout tagged only `highway`) reads 0 for a point it encloses. For a search across the antimeridian, the service checks the additional box candidates against the unrounded distance before caching or paging. It keeps the matches from `around` and containment even when their displayed distance exceeds the radius. Longitudes are folded to the side nearest the point, and the clip box is written west > east as Overpass reads it; a point exactly on ±180° counts no segment beyond it, since OSM splits everything there. A circle reaching a pole spans every longitude; containment of a polygon enclosing a pole follows its lat/lon outline, as it does for every OSM consumer.
 
 **Nominatim does not return exhaustive POI lists.** The search endpoint returns the best matches for a query, not all matching objects. For exhaustive lists ("all pharmacies in Seattle"), use Overpass. Nominatim's own documentation states this explicitly.
 

@@ -91,6 +91,8 @@ export type OverpassResult = OverpassResponse & {
    * the arm's area lookup, so only areas whose outline lies inside the radius were matched.
    */
   containmentUnchecked?: true;
+  /** Supplemental date-line candidates omitted because their distance was unknown. */
+  uncheckedCandidates?: number;
 };
 
 /**
@@ -99,6 +101,8 @@ export type OverpassResult = OverpassResponse & {
  * the containment arm (#113), which answer when an endpoint refuses the arm's area lookup.
  */
 export type OverpassRankFrom = OverpassLatLon & {
+  /** Radius check for supplemental box candidates across the antimeridian (#145). */
+  radiusMeters?: number;
   centerQuery?: string;
   uncontained?: { query: string; centerQuery?: string };
 };

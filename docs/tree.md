@@ -1,6 +1,6 @@
 # openstreetmap-mcp-server - Directory Structure
 
-Generated on: 2026-11-23 22:19:41
+Generated on: 2026-12-21 15:24:44
 
 ```text
 openstreetmap-mcp-server/
@@ -229,6 +229,7 @@ openstreetmap-mcp-server/
 │   │   ├── openstreetmap-markdown-escape.test.ts
 │   │   ├── openstreetmap-name-hint.test.ts
 │   │   ├── openstreetmap-nominatim-body.tool.test.ts
+│   │   ├── openstreetmap-nominatim-language.test.ts
 │   │   ├── openstreetmap-osm-ids.test.ts
 │   │   ├── openstreetmap-overpass-errors.tool.test.ts
 │   │   ├── openstreetmap-query-bbox.tool.test.ts
@@ -266,6 +267,7 @@ openstreetmap-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

@@ -4,15 +4,13 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline as escapeMarkdownText } from '@cyanheads/mcp-ts-core/utils';
-import {
-  extractNominatimError,
-  isNetworkOrTimeoutFailure,
-} from '@/services/nominatim/nominatim-error.js';
+import { failNominatimRequest, nominatimErrors } from '@/services/nominatim/nominatim-error.js';
 import { getNominatimService } from '@/services/nominatim/nominatim-service.js';
 import { appendPlaceLines } from './openstreetmap-format.js';
 import {
+  languageNotice,
   nominatimAddressTypeEntry,
   nominatimAddressTypeOutput,
   nominatimLanguageInput,
@@ -115,6 +113,7 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
   // calls that requested extratags, the disclosure that tags decorate the looked-up objects
   // but never select them. Reaches structuredContent and content[] alike.
   enrichment: {
+    languageNotice,
     notice: z
       .string()
       .optional()
@@ -128,6 +127,7 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
   // text is identical on all three Nominatim tools, matching the field name and text
   // they already share (#52).
   enrichmentTrailer: {
+    languageNotice: { label: 'Language Notice' },
     tagSelectionCaveat: { label: 'Tag Selection Caveat' },
   },
 
@@ -140,32 +140,7 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
       recovery:
         'Each array element must be one OSM ID string: N (node), W (way), or R (relation) plus the id ("N12345", not "12345"), the object path ("node/12345"), or its openstreetmap.org URL — not a nested list of IDs in one element. No OSM id exceeds 9223372036854775807.',
     },
-    {
-      reason: 'invalid_parameters',
-      code: JsonRpcErrorCode.InvalidParams,
-      severity: 'notice',
-      when: 'Nominatim returned HTTP 400, refusing one of the forwarded parameters; its own message names which one.',
-      retryable: false,
-      recovery:
-        'Read the parameter Nominatim named in the message and correct that value before calling again — the identical request is refused identically, so retrying unchanged cannot succeed.',
-    },
-    {
-      reason: 'rate_limited',
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Nominatim returned HTTP 429, or HTTP 200 with a throttle document in place of JSON — the one request per second policy was exceeded.',
-      retryable: true,
-      recovery:
-        'Wait several seconds before retrying and keep the call rate at or below one request per second, or point OSM_NOMINATIM_BASE_URL at a private Nominatim instance.',
-      thrownBy: 'service',
-    },
-    {
-      reason: 'upstream_error',
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Nominatim returned a non-2xx status other than 400 or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out.',
-      retryable: true,
-      recovery:
-        'Retry after a short delay. If it persists, verify OSM_NOMINATIM_BASE_URL points at a working Nominatim endpoint — a 404 usually means the base URL is wrong — and check whether the instance is up.',
-    },
+    ...nominatimErrors('lookup'),
   ],
 
   async handler(input, ctx) {
@@ -213,33 +188,7 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
         },
         ctx,
       )
-      .catch((err: unknown) => {
-        if (err instanceof McpError) {
-          const data = err.data as Record<string, unknown> | undefined;
-          const reason = data?.reason as string | undefined;
-          if (reason === 'rate_limited' || reason === 'upstream_error') {
-            throw ctx.fail(reason, err.message);
-          }
-          // #120: Nominatim never answered — refused, unresolvable, or timed out.
-          if (isNetworkOrTimeoutFailure(err)) throw ctx.fail('upstream_error', err.message);
-          // fetchWithTimeout throws status-mapped errors with no reason — remap by status
-          if (!reason && typeof data?.status === 'number') {
-            // #59: a 400 is rejected input, not an outage. Folding it into
-            // upstream_error marked it retryable and replaced the parameter
-            // Nominatim named with a hint about the base URL.
-            if (data.status === 400) {
-              const detail = extractNominatimError(data.body);
-              throw ctx.fail(
-                'invalid_parameters',
-                detail ? `${err.message} Nominatim rejected the request: ${detail}` : err.message,
-              );
-            }
-            const mapped = data.status === 429 ? 'rate_limited' : 'upstream_error';
-            throw ctx.fail(mapped, err.message);
-          }
-        }
-        throw err;
-      });
+      .catch((err: unknown) => failNominatimRequest(err, ctx.fail));
 
     const foundOsmIds = new Set(
       results.flatMap((r) =>

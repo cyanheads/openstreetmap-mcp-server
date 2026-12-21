@@ -2010,6 +2010,80 @@ describe('openstreetmapQueryNearby containing areas (#113)', () => {
     serviceMode.real = false;
   });
 
+  it('finds Welagi across 180° and removes box corners before paging (#145)', async () => {
+    install(() =>
+      Response.json({
+        version: 0.6,
+        elements: [
+          {
+            type: 'node',
+            id: 1988920999,
+            lat: -16.8048744,
+            lon: 179.990617,
+            tags: { name: 'Wairiki' },
+          },
+          { type: 'nearby_extra', id: 1 },
+          {
+            type: 'node',
+            id: 9530936835,
+            lat: -16.7349032,
+            lon: -179.9411131,
+            tags: { name: 'Welagi Village' },
+          },
+          { type: 'node', id: 2, lat: -16.68, lon: -179.87, tags: { name: 'Corner' } },
+        ],
+      }),
+    );
+    const result = await runToolContract(openstreetmapQueryNearby, {
+      lat: -16.85,
+      lon: 179.97,
+      radius_meters: 20000,
+      tag_key: 'place',
+      element_types: ['node'],
+      tag_keys: ['name'],
+      offset: 1,
+      limit: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalFound: 2,
+      truncated: false,
+      elements: [{ osm_id: 9530936835, name: 'Welagi Village', distance_meters: 15916.3 }],
+    });
+    expect(textOf(result.content)).toContain(
+      '## Welagi Village\n**OSM:** N9530936835\n**Coordinates:** -16.7349032, -179.9411131\n**Distance:** 15916.3 m',
+    );
+    expect(textOf(result.content)).not.toContain('Corner');
+    const [query] = await submittedQl();
+    expect(query).toContain('make nearby_extra;');
+    expect(query).not.toContain('is_in');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('discloses unmeasurable extra candidates instead of declaring an empty search (#145)', async () => {
+    install(() =>
+      Response.json({
+        version: 0.6,
+        elements: [
+          { type: 'nearby_extra', id: 1 },
+          { type: 'relation', id: 11 },
+          { type: 'relation', id: 12 },
+          { type: 'nearby_nearest', id: 2 },
+        ],
+      }),
+    );
+    const result = await runToolContract(openstreetmapQueryNearby, {
+      lat: 0,
+      lon: -180,
+      tag_key: 'place',
+      element_types: ['relation'],
+    });
+    const notice =
+      'Results may be incomplete. Overpass returned too little location data to check 2 additional candidates across the antimeridian against radius_meters.';
+    expect(result.structuredContent).toMatchObject({ totalFound: 0, elements: [], notice });
+    expect(textOf(result.content)).toContain(notice);
+    expect(textOf(result.content)).not.toContain('No place features');
+  });
+
   it('returns the park around the point at 0 m from 100 m inside it', async () => {
     install(() => new Response(fixture('discovery-park-contained-nearby-live.json')));
 

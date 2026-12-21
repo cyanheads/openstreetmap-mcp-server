@@ -56,12 +56,7 @@ export function crossTagModes(scopeModes: readonly (readonly string[])[]): {
 
 /** Why the primary tag or an additional filter was rejected. */
 export type TagInputError =
-  | 'both'
-  | 'neither'
-  | 'blank'
-  | 'duplicate_key'
-  | 'invalid_chars'
-  | 'list_item_without_value';
+  'both' | 'neither' | 'blank' | 'duplicate_key' | 'invalid_chars' | 'list_item_without_value';
 
 /** How a supplied value matches: the whole tag value, or one item of a semicolon list. */
 export type TagMatchMode = 'exact' | 'list_item';

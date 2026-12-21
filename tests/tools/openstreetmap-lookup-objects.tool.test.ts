@@ -529,6 +529,7 @@ describe('openstreetmapLookupObjects', () => {
       ['EN', 'EN'],
       ['', undefined],
       ['sr_Latn', 'sr_Latn'],
+      ['sr-Latn-RS', 'sr-Latn-RS'],
     ])('accepts %j and hands the service %j', async (language, sent) => {
       mockLookup.mockResolvedValue([nodePlace]);
       const result = await runToolContract(openstreetmapLookupObjects, {

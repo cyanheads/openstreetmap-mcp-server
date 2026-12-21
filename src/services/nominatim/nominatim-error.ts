@@ -4,7 +4,7 @@
  * @module services/nominatim/nominatim-error
  */
 
-import type { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 /** Cap on upstream detail appended to the error message. */
 const UPSTREAM_DETAIL_LIMIT = 300;
@@ -30,7 +30,7 @@ const UNANSWERED_SOURCES: ReadonlySet<unknown> = new Set([
  * report. No other caller cancellation carries a source in the set: `FetchAborted`,
  * `NominatimSlotAborted`, and the bare abort reason a cancelled backoff rejects with.
  */
-export function isNetworkOrTimeoutFailure(error: McpError): boolean {
+function isNetworkOrTimeoutFailure(error: McpError): boolean {
   return UNANSWERED_SOURCES.has(error.data?.errorSource);
 }
 
@@ -48,7 +48,7 @@ export function isNetworkOrTimeoutFailure(error: McpError): boolean {
  * HTML page, an empty body, a truncated capture — so the caller keeps the bare
  * status message instead of appending boilerplate.
  */
-export function extractNominatimError(body: unknown): string | undefined {
+function extractNominatimError(body: unknown): string | undefined {
   if (typeof body !== 'string') return;
 
   let parsed: unknown;
@@ -71,4 +71,83 @@ export function extractNominatimError(body: unknown): string | undefined {
   return trimmed.length > UPSTREAM_DETAIL_LIMIT
     ? `${trimmed.slice(0, UPSTREAM_DETAIL_LIMIT)}…`
     : trimmed;
+}
+
+/** Status and transport failures shared by Nominatim tools. Only search pages by URL. */
+export function nominatimErrors(endpoint: 'search' | 'lookup' | 'reverse') {
+  return [
+    {
+      reason: 'invalid_parameters',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.InvalidParams,
+      severity: 'notice',
+      when: 'Nominatim returned HTTP 400, refusing one of the forwarded parameters; its own message names which one.',
+      retryable: false,
+      recovery:
+        'Read the parameter Nominatim named in the message and correct that value before calling again — the identical request is refused identically, so retrying unchanged cannot succeed.',
+    },
+    {
+      reason: 'request_too_long',
+      code: JsonRpcErrorCode.InvalidParams,
+      severity: 'notice',
+      retryable: false,
+      thrownBy: 'service',
+      when:
+        endpoint === 'search'
+          ? 'Nominatim returned HTTP 414 because the request URL was too long. Each exclude_place_ids entry increases its length.'
+          : 'Nominatim returned HTTP 414 because the request URL was too long.',
+      recovery:
+        endpoint === 'search'
+          ? 'Shorten long query fields or the language list. For a long paging walk, narrow the search with a more specific query, countrycodes, a bounded viewbox, layer, or featureType and start over without exclude_place_ids.'
+          : 'Shorten the language list or use a Nominatim instance that accepts longer URLs.',
+    },
+    {
+      reason: 'rate_limited',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Nominatim returned HTTP 429, or HTTP 200 with a throttle document in place of JSON — the one request per second policy was exceeded.',
+      retryable: true,
+      recovery:
+        'Wait several seconds before retrying and keep the call rate at or below one request per second, or point OSM_NOMINATIM_BASE_URL at a private Nominatim instance.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'upstream_error',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Nominatim returned a non-2xx status other than 400, 414, or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out.',
+      retryable: true,
+      recovery:
+        'Retry after a short delay. If it persists, verify OSM_NOMINATIM_BASE_URL points at a working Nominatim endpoint — a 404 usually means the base URL is wrong — and check whether the instance is up.',
+    },
+  ] as const;
+}
+
+type NominatimFailure = ReturnType<typeof nominatimErrors>[number]['reason'];
+
+/** Translate HTTP failures once for all three tool contracts. Caller cancellations pass through. */
+export function failNominatimRequest(
+  error: unknown,
+  fail: (reason: NominatimFailure, message: string) => McpError,
+  excludedCount?: number,
+): never {
+  if (!(error instanceof McpError)) throw error;
+  const { reason, status, body } = error.data ?? {};
+  if (reason === 'rate_limited' || reason === 'upstream_error') throw fail(reason, error.message);
+  if (isNetworkOrTimeoutFailure(error)) throw fail('upstream_error', error.message);
+  if (reason || typeof status !== 'number') throw error;
+  if (status === 400) {
+    const detail = extractNominatimError(body);
+    throw fail(
+      'invalid_parameters',
+      detail ? `${error.message} Nominatim rejected the request: ${detail}` : error.message,
+    );
+  }
+  if (status === 414) {
+    const exclusions = excludedCount ? ` carrying ${excludedCount} exclude_place_ids` : '';
+    throw fail(
+      'request_too_long',
+      `${error.message} The request URL${exclusions} is longer than this Nominatim instance accepts.`,
+    );
+  }
+  throw fail(status === 429 ? 'rate_limited' : 'upstream_error', error.message);
 }

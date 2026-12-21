@@ -160,7 +160,7 @@ describe('NominatimService', () => {
       ['de-CH-1996', 'de-CH'],
       // #144: a `_` script or region goes out with `-`, where Nominatim falls back from it.
       ['en_US', 'en-US'],
-      ['zh_Hant_TW', 'zh-Hant-TW'],
+      ['zh_Hant_TW', 'zh-Hant-TW,zh-Hant,zh'],
       ['en_US;q=0.8,fr', 'en-US;q=0.8,fr'],
     ])('sends %j to /search as %j', async (language, expected) => {
       expect(await sent('search', language)).toBe(expected);
@@ -172,6 +172,12 @@ describe('NominatimService', () => {
         expect(await sent('search', language)).toBe(language);
       },
     );
+
+    describe.each(['search', 'reverse', 'lookup'] as const)('/%s (#146)', (endpoint) => {
+      it.each(['sr-Latn-RS', 'sr_Latn_RS'])('expands %s before dispatch', async (language) => {
+        expect(await sent(endpoint, language)).toBe('sr-Latn-RS,sr-Latn,sr');
+      });
+    });
 
     it.each(['reverse', 'lookup'] as const)(
       'rewrites on /%s and leaves a readable tag alone',
@@ -598,16 +604,16 @@ describe('toNominatimLanguage (#134, #144)', () => {
     ['es_419', 'es'],
     ['zh_Hant', 'zh-Hant'],
     ['sr_Latn', 'sr-Latn'],
-    ['zh_Hant_TW', 'zh-Hant-TW'],
-    ['sr_Latn_RS', 'sr-Latn-RS'],
-    ['YUE_Hant_HK', 'yue-Hant-HK'],
+    ['zh_Hant_TW', 'zh-Hant-TW,zh-Hant,zh'],
+    ['sr_Latn_RS', 'sr-Latn-RS,sr-Latn,sr'],
+    ['YUE_Hant_HK', 'yue-Hant-HK,yue-Hant,yue'],
     ['ja_RM', 'ja-RM'],
     ['en_419', 'en'],
     ['es_419_x', 'es'],
     ['en_US_x', 'en-US_x'],
     ['sr_Latn_rm', 'sr-Latn_rm'],
     ['en_US-x', 'en-US-x'],
-    ['zh_Hant-tw', 'zh-Hant-tw'],
+    ['zh_Hant-tw', 'zh-Hant-tw,zh-Hant,zh'],
     ['en_US;q=0.8,fr', 'en-US;q=0.8,fr'],
     ['en_US,ja_rm;q=0.5,*;q=0.1', 'en-US,ja_rm;q=0.5,*;q=0.1'],
     [' pt_BR;q=0.5 , DE_CH', ' pt-BR;q=0.5 , de-CH'],
@@ -624,11 +630,11 @@ describe('toNominatimLanguage (#134, #144)', () => {
     // … and a region or variant keeps the case it was given.
     ['EN-US', 'en-US'],
     ['En-us', 'en-us'],
-    ['ZH-Hant-TW', 'zh-Hant-TW'],
+    ['ZH-Hant-TW', 'zh-Hant-TW,zh-Hant,zh'],
     // An ISO 15924 script right after the primary is sent as OSM keys spell it …
     ['sr-latn', 'sr-Latn'],
     ['SR-LATN', 'sr-Latn'],
-    ['zh-hant-TW', 'zh-Hant-TW'],
+    ['zh-hant-TW', 'zh-Hant-TW,zh-Hant,zh'],
     ['ZH-HANT', 'zh-Hant'],
     ['ja-latn;q=0.5,ja', 'ja-Latn;q=0.5,ja'],
     ['uz-cyrl', 'uz-Cyrl'],
@@ -661,17 +667,42 @@ describe('toNominatimLanguage (#134, #144)', () => {
     ),
   )('title-cases the script %s after a primary subtag', (script) => {
     expect(toNominatimLanguage(`xx-${script.toLowerCase()}`)).toBe(`xx-${script}`);
-    expect(toNominatimLanguage(`xx-${script.toUpperCase()}-YY`)).toBe(`xx-${script}-YY`);
+    expect(toNominatimLanguage(`xx-${script.toUpperCase()}-YY`)).toBe(
+      `xx-${script}-YY,xx-${script},xx`,
+    );
+  });
+
+  it.each([
+    ['zh-Hant-TW;q=0.8', 'zh-Hant-TW;q=0.8,zh-Hant;q=0.8,zh;q=0.8'],
+    ['sr-Latn-RS,sr;q=0.1', 'sr-Latn-RS,sr-Latn,sr;q=0.1'],
+    ['sr-Cyrl,sr-Latn-RS;q=0.5', 'sr-Cyrl,sr-Latn-RS;q=0.5,sr-Latn;q=0.5'],
+    ['sr-Latn-RS,SR_Latn;q=0.1', 'sr-Latn-RS,sr,sr-Latn;q=0.1'],
+    ['sr-Latn-RS,sr-BA', 'sr-Latn-RS,sr-Latn,sr,sr-BA'],
+    ['sr-BA,sr-Latn-RS', 'sr-BA,sr-Latn-RS,sr-Latn'],
+    ['sr-Latn-RS;q=0,sr-Latn-BA', 'sr-Latn-RS;q=0,sr-Latn-BA,sr-Latn,sr'],
+    ['sr-Latn-RS,sr-Latn-RS', 'sr-Latn-RS,sr-Latn,sr,sr-Latn-RS'],
+    ['sr-Cyrl-RS,sr-Latn-RS', 'sr-Cyrl-RS,sr-Cyrl,sr,sr-Latn-RS,sr-Latn'],
+    ['sr-Latn-419', 'sr-Latn'],
+    ['sr-Latn-RS-1996', 'sr-Latn-RS,sr-Latn,sr'],
+    ['\nZH_Hant_TW;\nQ = 0.0, ,*', '\nzh-Hant-TW;\nQ = 0.0,zh-Hant;\nQ = 0.0,zh;\nQ = 0.0, ,*'],
+  ])('preserves preference order for %j (#146)', (value, expected) => {
+    expect(toNominatimLanguage(value)).toBe(expected);
   });
 
   it.each([
     'en',
     'en-us',
     'zh-Hant',
-    'zh-Hant-TW',
+    'zh-Hant-TW,zh-Hant,zh',
     'sr-Latn',
     'be-tarask',
     'roa-tara',
+    'roa-tara-IT',
+    'sr-Latn-variant',
+    'sr-Latn-',
+    'sr-Latn-RSX',
+    'sr-Latn-RS,sr-Latn;q=0.2,sr;q=0.1',
+    '\nsr-Cyrl;\r\nQ = 0.8 ,\t*, ,zh-Hant',
     'sgn-ase',
     'en-US-x-priv',
     'en-',
@@ -738,6 +769,10 @@ describe('toNominatimLanguage cost (#134, #144)', () => {
     { shape: 'a long run of _x in one subtag', make: (n: number) => `EN-${repeated('_x', n)}` },
     // #144: the `_` script and region take a `-` before the cut and the script steps run.
     { shape: 'many script-and-region parts', make: (n: number) => repeated('ZH_Hant_TW,', n) },
+    {
+      shape: 'weighted regions with line breaks and a late explicit script',
+      make: (n: number) => `${repeated('sr-Latn-RS;\nQ = 0.5,\r\nsr-Cyrl-BA,', n)}sr-Latn;q=0`,
+    },
     {
       shape: 'a script and region, then a long run of _x',
       make: (n: number) => `EN_Latn_US${repeated('_x', n)}`,

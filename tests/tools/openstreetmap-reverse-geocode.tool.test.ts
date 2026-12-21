@@ -744,6 +744,7 @@ describe('openstreetmapReverseGeocode', () => {
       ['EN', 'EN'],
       ['   ', undefined],
       ['zh_Hant_TW', 'zh_Hant_TW'],
+      ['sr-Latn-RS;q=0.5', 'sr-Latn-RS;q=0.5'],
     ])('accepts %j and hands the service %j', async (language, sent) => {
       mockReverse.mockResolvedValue(validPlace);
       const result = await runToolContract(openstreetmapReverseGeocode, {

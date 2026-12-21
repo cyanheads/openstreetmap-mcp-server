@@ -25,9 +25,7 @@ type Radius = { lat: number; lon: number; radiusMeters: number };
  * the bounding box its query printed, when it printed one (#143).
  */
 export type NameHintScope =
-  | { box: Box }
-  | Radius
-  | { areaRef: OverpassAreaRef; bounds?: OverpassBounds };
+  { box: Box } | Radius | { areaRef: OverpassAreaRef; bounds?: OverpassBounds };
 
 /** Meters per degree of arc on the 6,371 km sphere, the figure a radius's box is drawn with. */
 const METERS_PER_DEGREE = 111_195;

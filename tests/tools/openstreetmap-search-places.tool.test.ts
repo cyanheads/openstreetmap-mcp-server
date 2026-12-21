@@ -2040,6 +2040,7 @@ describe('openstreetmapSearchPlaces', () => {
       ['   ', null],
       // #144: Nominatim falls back to `en` from `en-US`, never from `en_US`.
       ['en_US', 'en-US'],
+      ['sr_Latn_RS', 'sr-Latn-RS,sr-Latn,sr'],
     ])('sends the language %j to /search as accept-language %j', async (language, sent) => {
       fetchStub.mockImplementation(
         async () =>

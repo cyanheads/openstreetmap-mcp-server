@@ -240,7 +240,7 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
       .string()
       .optional()
       .describe(
-        'Why this page is empty and what to try: nothing matched (widen the radius or change the tag; for an exact name, a name search to run), or offset ran past the end (retry lower). On any page, also names the tag to retry with when amenity names a value OpenStreetMap tags under another key (tourism=museum, not amenity=museum) or a primary feature key or value was sent capitalized or spaced (amenity=fast_food), and says when distances were measured to bounding-box centers or areas containing the point went unchecked. Absent otherwise.',
+        'Why this page is empty and what to try: nothing matched (widen the radius or change the tag; for an exact name, a name search to run), or offset ran past the end (retry lower). On any page, also names the tag to retry with when amenity names a value OpenStreetMap tags under another key (tourism=museum, not amenity=museum) or a primary feature key or value was sent capitalized or spaced (amenity=fast_food), and says when distances were measured to bounding-box centers, areas containing the point went unchecked, or candidates across the antimeridian lacked a measurable distance. Absent otherwise.',
       ),
     limitNotice: limitNoticeField,
   },
@@ -481,23 +481,17 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
      * own, so a sentence after it starts a new line.
      */
     const tagHint = tagRetryHint(resolved);
-    const nameHint =
-      allPois.length === 0
-        ? nameSearchHint(resolved, {
-            lat: input.lat,
-            lon: input.lon,
-            radiusMeters: input.radius_meters,
-          })
-        : undefined;
+    const total = allPois.length;
+    const confirmedEmpty = total === 0 && !response.uncheckedCandidates;
+    const nameHint = confirmedEmpty ? nameSearchHint(resolved, around) : undefined;
     let notice = tagHint;
     if (limited.length === 0) {
-      const total = allPois.length;
-      if (total === 0) {
+      if (confirmedEmpty) {
         notice = `No ${effectiveTag} features found within ${input.radius_meters}m. ${
           [tagHint, nameHint].filter(Boolean).join(' ') ||
           'Try a larger radius_meters, a different tag, or verify the coordinates.'
         }`;
-      } else {
+      } else if (total > 0) {
         // An empty page with matches upstream means the offset ran past the last
         // page — a paging mistake. Telling the caller to widen the search would
         // send them to correct a query that already worked.
@@ -515,6 +509,9 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
     const trailing = [
       response.rankedByCenter ? CENTER_RANKED_NOTICE : undefined,
       response.containmentUnchecked ? CONTAINMENT_UNCHECKED_NOTICE : undefined,
+      response.uncheckedCandidates
+        ? `Results may be incomplete. Overpass returned too little location data to check ${response.uncheckedCandidates} additional candidate${response.uncheckedCandidates === 1 ? '' : 's'} across the antimeridian against radius_meters.`
+        : undefined,
     ]
       .filter(Boolean)
       .join(' ');

@@ -1,6 +1,6 @@
 /**
  * @fileoverview Input validators for parameters Nominatim refuses with HTTP 400 or
- *   silently discards, and the one output field the Nominatim-backed tool definitions
+ *   silently discards, and the output fields the Nominatim-backed tool definitions
  *   share word for word.
  * @module mcp-server/tools/definitions/openstreetmap-nominatim-input
  */
@@ -164,6 +164,12 @@ export const nominatimLanguageInput = z
   ])
   .optional()
   .describe('Language for names. Default: the local OSM language.');
+
+/** A separate trailer preserves any paging or missing-ID notice on the same response. */
+export const languageNotice = z
+  .string()
+  .optional()
+  .describe('Reports when a URL limit prevented adding language fallbacks.');
 
 /**
  * The `addresstype` output field the three Nominatim tools share, held once so its text

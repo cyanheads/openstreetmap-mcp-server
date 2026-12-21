@@ -114,7 +114,7 @@ const UNDERSCORE_SUBTAGS_PATTERN = /^(?:_[A-Z][a-z]{3})?(?:_(?:[A-Z]{2}|\d{3}))?
 const DIGIT_SUBTAG_PATTERN = /-[A-Za-z_]*\d/;
 
 /** A four-letter subtag right after the primary subtag, where a script (`Latn`, `Hant`) sits. */
-const FOUR_LETTER_SUBTAG_PATTERN = /^-([A-Za-z])([A-Za-z]{3})(?=[-_]|$)/;
+const FOUR_LETTER_SUBTAG_PATTERN = /^-[A-Za-z]{4}(?=[-_]|$)/;
 
 /**
  * The ISO 15924 script codes of the IANA language subtag registry (2026-11-18), lowercased. Four
@@ -128,41 +128,71 @@ const SCRIPT_SUBTAGS = new Set(
 );
 
 /**
- * Rewrites a validated `language` value into the spelling Nominatim reads (#134), part by part.
- *
- * Nominatim reads a part only when it is letters, `_`, and `-` with an optional `;q=` weight,
- * then looks up `name:<tag>` case-sensitively and falls back to the tag before its first `-`.
- * OSM keys carry a lowercase primary subtag and a title-case script (`name:sr-Latn`), so `EN`
- * selected nothing and `sr-latn` fell back to `sr`, the Cyrillic name; and a digit-bearing
- * subtag (`es-419`, `de-CH-1996`) dropped the whole part, fallback included. So a `_` script and
- * `_` region right after the primary subtag take a `-` first (#144), which makes each value
- * forwarded as its hyphen spelling is: `en_US` is sent as `en-US`, `zh_Hant_TW` as `zh-Hant-TW`,
- * `es_419` as `es`. Then the primary subtag is lowercased, a script right after it is
- * title-cased, and the tag is cut before its first subtag carrying a digit: `EN-US` is sent as
- * `en-US`, `sr-latn` as `sr-Latn`, `es-419` as `es`, `en-001;q=0.8` as `en;q=0.8`. Everything
- * else — weights, spacing, empty parts, `*`, a lowercase `_` suffix (`ja_rm`, `en_us`), the case
- * of a region or variant, four letters that are no script (`roa-tara`) — is sent as given.
+ * Nominatim drops any digit-bearing tag and matches name keys case-sensitively (#134).
+ * Convert ICU separators before cutting numeric subtags so es_419 and es-419 agree (#144).
  */
-export function toNominatimLanguage(value: string): string {
-  return value
-    .split(',')
-    .map((part) =>
-      part.replace(LANGUAGE_TAG_PATTERN, (_tag, space: string, primary: string, tail: string) => {
-        const rest = tail.replace(UNDERSCORE_SUBTAGS_PATTERN, (subtags) =>
-          subtags.replaceAll('_', '-'),
-        );
-        const cut = rest.search(DIGIT_SUBTAG_PATTERN);
-        const subtags = (cut === -1 ? rest : rest.slice(0, cut)).replace(
-          FOUR_LETTER_SUBTAG_PATTERN,
-          (subtag, first: string, others: string) =>
-            SCRIPT_SUBTAGS.has(`${first}${others}`.toLowerCase())
-              ? `-${first.toUpperCase()}${others.toLowerCase()}`
-              : subtag,
-        );
-        return `${space}${primary.toLowerCase()}${subtags}`;
-      }),
-    )
-    .join(',');
+function normalizeTag(primary: string, tail: string): { tag: string; fallback?: string } {
+  const rest = tail.replace(UNDERSCORE_SUBTAGS_PATTERN, (subtags) => subtags.replaceAll('_', '-'));
+  const cut = rest.search(DIGIT_SUBTAG_PATTERN);
+  const subtags = cut === -1 ? rest : rest.slice(0, cut);
+  const script = FOUR_LETTER_SUBTAG_PATTERN.exec(subtags)?.[0].slice(1).toLowerCase();
+  if (!script || !SCRIPT_SUBTAGS.has(script)) return { tag: primary + subtags };
+  const prefix = `${primary}-${script.charAt(0).toUpperCase()}${script.slice(1)}`;
+  const remaining = subtags.slice(5);
+  const tag = prefix + remaining;
+  return /^-[A-Za-z]{2}(?=[-_]|$)/.test(remaining) ? { tag, fallback: prefix } : { tag };
+}
+
+interface LanguagePreference {
+  index: number;
+  primary: string;
+  suffix: string;
+  weight: number;
+}
+
+/**
+ * Nominatim sorts by descending weight (stable), then inserts the primary after every
+ * hyphenated tag unless explicitly listed. For sr-Latn-RS we need sr-Latn before sr (#146).
+ * Supply sr ourselves only when this region owns the first fallback to it, or we'd suppress
+ * a higher-priority tag's implicit sr. Explicit entries always keep their own weights.
+ */
+export function toNominatimLanguage(value: string, includeFallbacks = true): string {
+  const parts = value.split(',');
+  const explicit = new Set<string>();
+  const primaries = new Map<string, LanguagePreference>();
+  const scripts = new Map<string, LanguagePreference>();
+  for (const [index, part] of parts.entries()) {
+    parts[index] = part.replace(
+      LANGUAGE_TAG_PATTERN,
+      (match, space: string, language: string, tail: string) => {
+        const primary = language.toLowerCase();
+        const { tag, fallback } = normalizeTag(primary, tail);
+        if (!includeFallbacks) return space + tag;
+        explicit.add(tag);
+        if (tag.startsWith(`${primary}-`)) {
+          const suffix = part.slice(match.length).trimEnd();
+          const weight = suffix ? Number(suffix.slice(suffix.indexOf('=') + 1)) : 1;
+          const preference = { index, primary, weight, suffix };
+          const best = primaries.get(primary);
+          if (!best || weight > best.weight) primaries.set(primary, preference);
+          if (fallback) {
+            const previous = scripts.get(fallback);
+            if (!previous || weight > previous.weight) scripts.set(fallback, preference);
+          }
+        }
+        return space + tag;
+      },
+    );
+  }
+
+  for (const [script, preference] of scripts) {
+    const { index, primary, suffix } = preference;
+    if (!explicit.has(script)) parts[index] += `,${script}${suffix}`;
+    if (!explicit.has(primary) && primaries.get(primary) === preference) {
+      parts[index] += `,${primary}${suffix}`;
+    }
+  }
+  return parts.join(',');
 }
 
 /**
@@ -273,11 +303,6 @@ export class NominatimService {
     return getServerConfig().nominatimBaseUrl;
   }
 
-  private buildCacheKey(endpoint: string, params: Record<string, unknown>): string {
-    const hash = createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
-    return `nominatim/${endpoint}/${hash}`;
-  }
-
   /**
    * One request ladder under the call's budget ({@link CALL_BUDGET_MS}). `withRetry`
    * starts the clock, and each attempt's signal — the budget plus the caller's cancellation
@@ -290,28 +315,71 @@ export class NominatimService {
    * cancellation outranks the budget inside `withRetry` and passes through untouched, and a
    * Retry-After that outlasts what is left fails at once with its status, as it always has.
    */
-  private request<T>(
+  private async request<Wire, Result>(
     path: 'lookup' | 'reverse' | 'search',
     params: Record<string, string>,
     ctx: Context,
-  ): Promise<T> {
-    return withRetry(({ signal }) => this.fetchJson<T>(path, params, ctx, signal), {
-      operation: `nominatim.${path}`,
-      context: ctx,
-      baseDelayMs: 1100,
-      isTransient: isTransientNominatimError,
-      signal: ctx.signal,
-      deadlineMs: CALL_BUDGET_MS,
-    }).catch((error: unknown) => {
-      if (error instanceof McpError && error.data?.reason === 'retry_deadline_exceeded') {
-        throw serviceUnavailable(
-          `Nominatim did not answer within the ${CALL_BUDGET_MS}ms budget for this call.`,
-          { reason: 'upstream_error' },
-          { cause: error },
-        );
-      }
-      throw error;
-    });
+    parse: (body: Wire) => Result,
+  ): Promise<Result> {
+    const hash = createHash('sha256').update(JSON.stringify(params)).digest('hex').slice(0, 16);
+    const cacheKey = `nominatim/${path}/v2/${hash}`;
+    let entry = await ctx.state.get<{ result: Result; withoutFallbacks: boolean }>(cacheKey);
+    if (entry != null) {
+      ctx.log.debug(`Nominatim ${path} cache hit`, { cacheKey });
+    } else {
+      const language = params['accept-language'];
+      if (language) params['accept-language'] = toNominatimLanguage(language);
+      let withoutFallbacks = false;
+      const attempt = async ({ signal }: { signal: AbortSignal }) => {
+        try {
+          return await this.fetchJson<Wire>(path, params, ctx, signal);
+        } catch (error) {
+          if (
+            !language ||
+            withoutFallbacks ||
+            !(error instanceof McpError) ||
+            error.data?.status !== 414
+          )
+            throw error;
+          /**
+           * #146: script fallbacks can push an otherwise valid URL over the instance's limit.
+           * Keep every requested preference. A later transient retry must use this shorter
+           * request too, on the same pacer and deadline.
+           */
+          const requested = toNominatimLanguage(language, false);
+          if (requested === params['accept-language']) throw error;
+          params['accept-language'] = requested;
+          withoutFallbacks = true;
+          return this.fetchJson<Wire>(path, params, ctx, signal);
+        }
+      };
+      const body = await withRetry(attempt, {
+        operation: `nominatim.${path}`,
+        context: ctx,
+        baseDelayMs: 1100,
+        isTransient: isTransientNominatimError,
+        signal: ctx.signal,
+        deadlineMs: CALL_BUDGET_MS,
+      }).catch((error: unknown) => {
+        if (error instanceof McpError && error.data?.reason === 'retry_deadline_exceeded') {
+          throw serviceUnavailable(
+            `Nominatim did not answer within the ${CALL_BUDGET_MS}ms budget for this call.`,
+            { reason: 'upstream_error' },
+            { cause: error },
+          );
+        }
+        throw error;
+      });
+      entry = { result: parse(body), withoutFallbacks };
+      await ctx.state.set(cacheKey, entry, { ttl: CACHE_TTL_SECONDS });
+    }
+    if (entry.withoutFallbacks) {
+      ctx.enrich({
+        languageNotice:
+          'The expanded language list exceeded the URL limit. Nominatim received all requested preferences without the extra script and language fallbacks.',
+      });
+    }
+    return entry.result;
   }
 
   /**
@@ -364,14 +432,7 @@ export class NominatimService {
     return parseNominatimBody<T>(await response.text());
   }
 
-  async search(params: NominatimSearchParams, ctx: Context): Promise<NominatimPlace[]> {
-    const cacheKey = this.buildCacheKey('search', params);
-    const cached = await ctx.state.get<NominatimPlace[]>(cacheKey);
-    if (cached != null) {
-      ctx.log.debug('Nominatim search cache hit', { cacheKey });
-      return cached;
-    }
-
+  search(params: NominatimSearchParams, ctx: Context): Promise<NominatimPlace[]> {
     const queryParams: Record<string, string> = {};
     const setIfTruthy = (key: string, val: string | number | boolean | undefined) => {
       if (val) queryParams[key] = String(val);
@@ -390,7 +451,7 @@ export class NominatimService {
     // all-lowercase form silently disables the filter.
     setIfTruthy('featureType', params.featureType);
     if (params.extratags) queryParams.extratags = '1';
-    if (params.language) queryParams['accept-language'] = toNominatimLanguage(params.language);
+    setIfTruthy('accept-language', params.language);
     // A viewbox alone biases ranking; bounded=1 turns it into a hard filter. Sent as
     // a bare flag rather than bounded=0, which Nominatim would read as unset anyway.
     setIfTruthy('viewbox', params.viewbox);
@@ -403,24 +464,15 @@ export class NominatimService {
 
     ctx.log.info('Nominatim search', { params });
 
-    const raw = await this.request<RawNominatimPlace[]>('search', queryParams, ctx);
-
-    const results = raw.map(parsePlace);
-    await ctx.state.set(cacheKey, results, { ttl: CACHE_TTL_SECONDS });
-    return results;
+    return this.request('search', queryParams, ctx, (places: RawNominatimPlace[]) =>
+      places.map(parsePlace),
+    );
   }
 
-  async reverse(
+  reverse(
     params: NominatimReverseParams,
     ctx: Context,
   ): Promise<NominatimPlace | NominatimErrorBody> {
-    const cacheKey = this.buildCacheKey('reverse', params);
-    const cached = await ctx.state.get<NominatimPlace | NominatimErrorBody>(cacheKey);
-    if (cached != null) {
-      ctx.log.debug('Nominatim reverse cache hit', { cacheKey });
-      return cached;
-    }
-
     const queryParams: Record<string, string> = {
       lat: String(params.lat),
       lon: String(params.lon),
@@ -428,44 +480,30 @@ export class NominatimService {
     if (params.zoom !== undefined) queryParams.zoom = String(params.zoom);
     if (params.layer) queryParams.layer = params.layer;
     if (params.extratags) queryParams.extratags = '1';
-    if (params.language) queryParams['accept-language'] = toNominatimLanguage(params.language);
+    if (params.language) queryParams['accept-language'] = params.language;
 
     ctx.log.info('Nominatim reverse', { lat: params.lat, lon: params.lon });
 
-    const body = await this.request<RawNominatimPlace | NominatimErrorBody>(
+    return this.request(
       'reverse',
       queryParams,
       ctx,
+      (body: RawNominatimPlace | NominatimErrorBody) => ('error' in body ? body : parsePlace(body)),
     );
-
-    // An error body carries no place fields at all, so there is nothing to parse; the
-    // tool reads the shape and fails the call with no_coverage.
-    const result = 'error' in body ? body : parsePlace(body);
-    await ctx.state.set(cacheKey, result, { ttl: CACHE_TTL_SECONDS });
-    return result;
   }
 
-  async lookup(params: NominatimLookupParams, ctx: Context): Promise<NominatimPlace[]> {
-    const cacheKey = this.buildCacheKey('lookup', params);
-    const cached = await ctx.state.get<NominatimPlace[]>(cacheKey);
-    if (cached != null) {
-      ctx.log.debug('Nominatim lookup cache hit', { cacheKey });
-      return cached;
-    }
-
+  lookup(params: NominatimLookupParams, ctx: Context): Promise<NominatimPlace[]> {
     const queryParams: Record<string, string> = {
       osm_ids: params.osm_ids.join(','),
     };
     if (params.extratags) queryParams.extratags = '1';
-    if (params.language) queryParams['accept-language'] = toNominatimLanguage(params.language);
+    if (params.language) queryParams['accept-language'] = params.language;
 
     ctx.log.info('Nominatim lookup', { osm_ids: params.osm_ids });
 
-    const raw = await this.request<RawNominatimPlace[]>('lookup', queryParams, ctx);
-
-    const results = raw.map(parsePlace);
-    await ctx.state.set(cacheKey, results, { ttl: CACHE_TTL_SECONDS });
-    return results;
+    return this.request('lookup', queryParams, ctx, (places: RawNominatimPlace[]) =>
+      places.map(parsePlace),
+    );
   }
 }
 

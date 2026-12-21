@@ -709,9 +709,15 @@ describe('advertised search-mode requirement', () => {
  * openstreetmap_query_bbox's `offset` promised that re-paging costs no extra upstream request,
  * which a result past 100000 elements or 25 MiB breaks; it now names both, as query_raw's does.
  * openstreetmap_query_nearby's names the 100000-element one, the only one a ranked result meets.
+ *
+ * Re-measured at 61,726 B (+66 B) for #145. The nearby notice also reports candidates
+ * across the antimeridian whose distance Overpass supplied too little data to measure.
+ *
+ * Re-measured at 62,235 B (+509 B) for #146. The three Nominatim tools disclose
+ * omitted fallbacks in languageNotice and classify a persistent HTTP 414 as request_too_long.
  */
 describe('advertised catalog budget', () => {
-  const ADVERTISED_TEXT_CEILING_BYTES = 61_660;
+  const ADVERTISED_TEXT_CEILING_BYTES = 62_235;
 
   const definitions = [
     openstreetmapSearchPlaces,
@@ -1056,12 +1062,14 @@ describe('advertised facts held by prior decisions', () => {
       openstreetmap_reverse_geocode: [
         'no_coverage',
         'invalid_parameters',
+        'request_too_long',
         'rate_limited',
         'upstream_error',
       ],
       openstreetmap_lookup_objects: [
         'invalid_id_format',
         'invalid_parameters',
+        'request_too_long',
         'rate_limited',
         'upstream_error',
       ],
@@ -1138,12 +1146,14 @@ describe('advertised facts held by prior decisions', () => {
       openstreetmap_reverse_geocode: {
         no_coverage: 'notice',
         invalid_parameters: 'notice',
+        request_too_long: 'notice',
         rate_limited: 'error',
         upstream_error: 'error',
       },
       openstreetmap_lookup_objects: {
         invalid_id_format: 'notice',
         invalid_parameters: 'notice',
+        request_too_long: 'notice',
         rate_limited: 'error',
         upstream_error: 'error',
       },

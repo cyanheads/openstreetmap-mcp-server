@@ -1113,9 +1113,11 @@ export function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: 
 
 /**
  * The element types of the `make` separators the around query prints between its prints
- * (#103): the matched records come first, the circle-clipped geometry after
+ * (#103): native records come first, supplemental candidates after EXTRA_PRINT (#145),
+ * the circle-clipped geometry after
  * `NEAREST_PRINT`, the strip-clipped geometry after `STRIP_PRINT`.
  */
+const EXTRA_PRINT = 'nearby_extra';
 const NEAREST_PRINT = 'nearby_nearest';
 const STRIP_PRINT = 'nearby_strip';
 
@@ -1138,6 +1140,18 @@ const OVERPASS_METERS_PER_DEGREE = 40_000_000 / 360;
 const STRIP_HALF_WIDTH_DEGREES = 1e-7;
 
 type Bounds = { south: number; west: number; north: number; east: number };
+
+/**
+ * Does the unpadded circle reach the date line? On the Greenwich half of the globe
+ * its closest point is a pole. Else use the cross-track angle to the meridian.
+ */
+function reachesDateLine({ lat, lon, radiusMeters }: OverpassAroundParams): boolean {
+  const degrees = radiusMeters / OVERPASS_METERS_PER_DEGREE;
+  if (degrees >= 90 - Math.abs(lat)) return true;
+  if (Math.abs(lon) <= 90) return false;
+  const rad = Math.PI / 180;
+  return Math.cos(lat * rad) * Math.sin((180 - Math.abs(lon)) * rad) <= Math.sin(degrees * rad);
+}
 
 /** An Overpass bbox clause; west > east crosses the antimeridian, as Overpass reads it. */
 function bboxClause({ south, west, north, east }: Bounds): string {
@@ -1292,6 +1306,38 @@ function isArea(record: OverpassElement): boolean {
 }
 
 /**
+ * Only records after EXTRA_PRINT need a radius check (#145). Native matches include
+ * containing areas and long ways whose centers can be much farther away. A box hit
+ * without a measurable point supplies no evidence of a match.
+ */
+function rankRecords(
+  records: OverpassElement[],
+  radiusMeters: number | undefined,
+  distanceOf: (record: OverpassElement) => number | undefined,
+): Pick<OverpassResult, 'elements' | 'uncheckedCandidates'> {
+  const ranked: OverpassElement[] = [];
+  let uncheckedCandidates = 0;
+  let extra = false;
+  for (const record of records) {
+    const kind: string = record.type;
+    if (kind === EXTRA_PRINT) {
+      extra = true;
+      continue;
+    }
+    const distanceMeters = distanceOf(record);
+    if (extra) {
+      if (distanceMeters === undefined || radiusMeters === undefined) {
+        uncheckedCandidates++;
+        continue;
+      }
+      if (distanceMeters > radiusMeters) continue;
+    }
+    ranked.push(distanceMeters === undefined ? record : { ...record, distanceMeters });
+  }
+  return { elements: ranked, ...(uncheckedCandidates && { uncheckedCandidates }) };
+}
+
+/**
  * Splits the around query's response at its separators and gives every record its distance
  * from `point` (#103): a node's own coordinate; for a way or relation, 0 when it is an area
  * containing the point, else the nearest point of its circle-clipped geometry. A way or
@@ -1303,7 +1349,7 @@ function isArea(record: OverpassElement): boolean {
  */
 export function rankByNearestPoint(
   response: OverpassResult,
-  point: OverpassLatLon,
+  point: OverpassRankFrom,
 ): OverpassResult {
   const records: OverpassElement[] = [];
   const nearestPrint: OverpassElement[] = [];
@@ -1333,10 +1379,7 @@ export function rankByNearestPoint(
 
   return {
     ...response,
-    elements: records.map((record) => {
-      const distanceMeters = distanceOf(record);
-      return distanceMeters === undefined ? record : { ...record, distanceMeters };
-    }),
+    ...rankRecords(records, point.radiusMeters, distanceOf),
   };
 }
 
@@ -1371,15 +1414,13 @@ export function elementPoint(el: OverpassElement): OverpassLatLon | undefined {
  * result `rankedByCenter`, so the tool can say its distances are not to nearest points.
  * Exported for unit testing.
  */
-export function rankByCenter(response: OverpassResult, point: OverpassLatLon): OverpassResult {
+export function rankByCenter(response: OverpassResult, point: OverpassRankFrom): OverpassResult {
   return {
     ...response,
     rankedByCenter: true,
-    elements: response.elements.map((record) => {
+    ...rankRecords(response.elements, point.radiusMeters, (record) => {
       const at = elementPoint(record);
-      return at === undefined
-        ? record
-        : { ...record, distanceMeters: haversineMeters(point.lat, point.lon, at.lat, at.lon) };
+      return at && haversineMeters(point.lat, point.lon, at.lat, at.lon);
     }),
   };
 }
@@ -1393,7 +1434,7 @@ const CENTER_ONLY = { centerOnly: true } as const;
 
 /** How one call ranks an around query's records (#103). */
 type Ranking = {
-  point: OverpassLatLon;
+  point: OverpassRankFrom;
   /** The center-only query to fall back to; absent when the query already prints centers alone. */
   centerQuery?: string | undefined;
   /** The query being run is the center-only one. */
@@ -1527,25 +1568,43 @@ export class OverpassService {
     params: OverpassQueryParams,
     spatialFilter: string,
     containing?: OverpassLatLon,
+    supplement?: Bounds,
   ): string[] {
     const tagFilter = [params, ...(params.filters ?? [])].map(tagClause).join('');
     const areaTypes = params.elementTypes.filter((t) => t !== 'node');
     const arm = containing && areaTypes.length > 0 ? containing : undefined;
-    return [
+    const select = (filter: string) =>
+      params.elementTypes.map((t) => `  ${t}${tagFilter}${filter};`);
+    const relations = params.elementTypes.includes('relation');
+    const print = (set: string) =>
+      relations
+        ? [`(node.${set};way.${set};);`, 'out center tags;', `rel.${set};`, 'out bb tags;']
+        : [`.${set} out center tags;`];
+    const head = [
       `[out:json][timeout:${params.timeoutSeconds}][maxsize:${OVERPASS_QL_DEFAULT_MAXSIZE_BYTES}];`,
       ...(arm ? [`is_in(${arm.lat},${arm.lon})->.inside;`] : []),
       '(',
-      ...params.elementTypes.map((t) => `  ${t}${tagFilter}${spatialFilter};`),
+      ...select(spatialFilter),
       ...(arm ? areaTypes.map((t) => `  ${t}(pivot.inside)${tagFilter};`) : []),
-      ...(params.elementTypes.includes('relation')
-        ? [
-            ')->.matched;',
-            '(node.matched;way.matched;);',
-            'out center tags;',
-            'rel.matched;',
-            'out bb tags;',
-          ]
-        : [');', 'out center tags;']),
+    ];
+    if (!supplement) {
+      return relations
+        ? [...head, ')->.matched;', ...print('matched')]
+        : [...head, ');', 'out center tags;'];
+    }
+    return [
+      ...head,
+      ')->.native;',
+      '(',
+      ...select(bboxClause(supplement)),
+      ')->.box;',
+      '(.box; - .native;)->.extra;',
+      ...print('native'),
+      `make ${EXTRA_PRINT};`,
+      'out;',
+      ...print('extra'),
+      // Leave the full set for both geometry prints, including the ways-only copy of _.
+      relations ? '(.native;.extra;)->.matched;' : '(.native;.extra;);',
     ];
   }
 
@@ -1591,6 +1650,7 @@ export class OverpassService {
     return {
       lat: params.lat,
       lon: params.lon,
+      ...(reachesDateLine(params) && { radiusMeters: params.radiusMeters }),
       centerQuery: this.buildAroundCenterQuery(params),
       uncontained: {
         query: this.aroundQuery(params, false),
@@ -1602,10 +1662,20 @@ export class OverpassService {
   /** The around match block, with the containment arm when `contained`. */
   private aroundMatch(params: OverpassAroundParams, contained: boolean): string[] {
     const { lat, lon, radiusMeters } = params;
+    /**
+     * Overpass expands around's tile range past ±180° without wrapping it (#145).
+     * Read only the missing side unless the circle clip covers all longitudes.
+     */
+    const supplement = reachesDateLine(params) ? circleBounds(lat, lon, radiusMeters) : undefined;
+    if (supplement && supplement.west > supplement.east) {
+      if (lon > 0) supplement.west = -180;
+      else supplement.east = 180;
+    }
     return this.matchBlock(
       params,
       `(around:${radiusMeters},${lat},${lon})`,
       contained ? { lat, lon } : undefined,
+      supplement,
     );
   }
 
@@ -2508,7 +2578,7 @@ export class OverpassService {
       ql,
       ctx,
       rankFrom && {
-        point: { lat: rankFrom.lat, lon: rankFrom.lon },
+        point: rankFrom,
         centerQuery: rankFrom.centerQuery === ql ? undefined : rankFrom.centerQuery,
         uncontained: rankFrom.uncontained?.query === ql ? undefined : rankFrom.uncontained,
       },

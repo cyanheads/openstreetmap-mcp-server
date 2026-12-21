@@ -4,18 +4,16 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline as escapeMarkdownText } from '@cyanheads/mcp-ts-core/utils';
-import {
-  extractNominatimError,
-  isNetworkOrTimeoutFailure,
-} from '@/services/nominatim/nominatim-error.js';
+import { failNominatimRequest, nominatimErrors } from '@/services/nominatim/nominatim-error.js';
 import { getNominatimService } from '@/services/nominatim/nominatim-service.js';
 import type { NominatimSearchParams } from '@/services/nominatim/types.js';
 import { appendPlaceLines } from './openstreetmap-format.js';
 import { clampLimit, limitNoticeField } from './openstreetmap-limit.js';
 import { renderNoticeMarkdown } from './openstreetmap-markdown-escape.js';
 import {
+  languageNotice,
   NOMINATIM_COUNTRYCODE_MESSAGE,
   NOMINATIM_COUNTRYCODE_PATTERN,
   NOMINATIM_EXCLUDE_ID_MESSAGE,
@@ -270,6 +268,7 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
   // the standing disclosure that tags decorate the matched objects but never select them.
   // Reaches both structuredContent and content[] without a format() entry.
   enrichment: {
+    languageNotice,
     effectiveQuery: z
       .string()
       .describe(
@@ -319,6 +318,7 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
   // #63: without a label an enrichment field renders under its raw camelCase key, so
   // the trailer read as a struct dump beside the Overpass tools' prose headings.
   enrichmentTrailer: {
+    languageNotice: { label: 'Language Notice' },
     effectiveQuery: { label: 'Effective Query' },
     truncated: { label: 'Results Truncated' },
     shown: { label: 'Results Shown' },
@@ -378,41 +378,7 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
       recovery:
         'Order the corners so west is strictly less than east and south strictly less than north. A box spanning the antimeridian cannot be expressed here — split it into one call east of 180 and one west of it.',
     },
-    {
-      reason: 'invalid_parameters',
-      code: JsonRpcErrorCode.InvalidParams,
-      severity: 'notice',
-      when: 'Nominatim returned HTTP 400, refusing one of the forwarded parameters; its own message names which one.',
-      retryable: false,
-      recovery:
-        'Read the parameter Nominatim named in the message and correct that value before calling again — the identical request is refused identically, so retrying unchanged cannot succeed.',
-    },
-    {
-      reason: 'request_too_long',
-      code: JsonRpcErrorCode.InvalidParams,
-      severity: 'notice',
-      when: 'Nominatim returned HTTP 414: the request URL, which grows with every exclude_place_ids entry, is longer than the instance accepts.',
-      retryable: false,
-      recovery:
-        'This Nominatim instance cannot page the query any further, and the identical request is refused identically. Narrow the search — a more specific query, countrycodes, a bounded viewbox, layer, or featureType — and start it over without exclude_place_ids, since the accumulated list alone keeps the URL too long.',
-    },
-    {
-      reason: 'rate_limited',
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Nominatim returned HTTP 429, or HTTP 200 with a throttle document in place of JSON — the one request per second policy was exceeded.',
-      retryable: true,
-      recovery:
-        'Wait several seconds before retrying and keep the call rate at or below one request per second, or point OSM_NOMINATIM_BASE_URL at a private Nominatim instance.',
-      thrownBy: 'service',
-    },
-    {
-      reason: 'upstream_error',
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Nominatim returned a non-2xx status other than 400, 414, or 429, or HTTP 200 with a non-JSON body carrying no throttle signature, or never answered: connection refused, host not found, or timed out.',
-      retryable: true,
-      recovery:
-        'Retry after a short delay. If it persists, verify OSM_NOMINATIM_BASE_URL points at a working Nominatim endpoint — a 404 usually means the base URL is wrong — and check whether the instance is up.',
-    },
+    ...nominatimErrors('search'),
   ],
 
   async handler(input, ctx) {
@@ -524,45 +490,9 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
           }
         : {}),
     };
-    const probed = await service.search(searchParams, ctx).catch((err: unknown) => {
-      if (err instanceof McpError) {
-        const data = err.data as Record<string, unknown> | undefined;
-        const reason = data?.reason as string | undefined;
-        if (reason === 'rate_limited' || reason === 'upstream_error') {
-          throw ctx.fail(reason, err.message);
-        }
-        // #120: Nominatim never answered — refused, unresolvable, or timed out.
-        if (isNetworkOrTimeoutFailure(err)) throw ctx.fail('upstream_error', err.message);
-        // fetchWithTimeout throws status-mapped errors with no reason — remap by status
-        if (!reason && typeof data?.status === 'number') {
-          // #59: a 400 is rejected input, not an outage. Folding it into
-          // upstream_error marked it retryable and replaced the parameter
-          // Nominatim named with a hint about the base URL.
-          if (data.status === 400) {
-            const detail = extractNominatimError(data.body);
-            throw ctx.fail(
-              'invalid_parameters',
-              detail ? `${err.message} Nominatim rejected the request: ${detail}` : err.message,
-            );
-          }
-          /**
-           * #119: the URL grows with every exclude_place_ids entry, and the instance caps its
-           * length — the public one answers a 700-ref walk with HTTP 414. The identical
-           * request is refused identically, so this is neither an outage nor retryable; the
-           * service already sends it once, since the 414's InvalidRequest is not transient.
-           */
-          if (data.status === 414) {
-            throw ctx.fail(
-              'request_too_long',
-              `${err.message} The request URL carrying ${excludePlaceIds.length} exclude_place_ids is longer than this Nominatim instance accepts.`,
-            );
-          }
-          const mapped = data.status === 429 ? 'rate_limited' : 'upstream_error';
-          throw ctx.fail(mapped, err.message);
-        }
-      }
-      throw err;
-    });
+    const probed = await service
+      .search(searchParams, ctx)
+      .catch((err: unknown) => failNominatimRequest(err, ctx.fail, excludePlaceIds.length));
 
     // The probe row proves a further match at the relevance cutoff; it is not itself a result.
     const hasFurtherMatch = probed.length > limit;

@@ -6997,6 +6997,56 @@ describe('OverpassService containment arm (#113)', () => {
       expect(service.buildAroundCenterQuery(nodes)).toBe(legacy);
     });
 
+    it('keeps the native query when only the padded clip crosses 180°', () => {
+      const ql = service.buildAroundQuery({
+        ...PARK,
+        elementTypes: ['node'],
+        lat: 0,
+        lon: 179.9549,
+        radiusMeters: 5000,
+      });
+      expect(ql).toBe(
+        [
+          '[out:json][timeout:25][maxsize:268435456];',
+          '(',
+          '  node["leisure"="park"](around:5000,0,179.9549);',
+          ');',
+          'out center tags;',
+        ].join('\n'),
+      );
+    });
+
+    it.each([
+      [0, 179.99],
+      [0, -179.99],
+      [89.99, 0],
+      [-89.99, 0],
+    ])('supplements every print at %s,%s with the same chain (#145)', (lat, lon) => {
+      const params: OverpassAroundParams = {
+        ...PARK,
+        lat,
+        lon,
+        radiusMeters: 5000,
+        elementTypes: ['node', 'way', 'relation'],
+        filters: [{ tagKey: 'name' }],
+      };
+      const rank = service.buildAroundRankFrom(params);
+      for (const ql of [
+        service.buildAroundQuery(params),
+        rank.centerQuery,
+        rank.uncontained?.query,
+        rank.uncontained?.centerQuery,
+      ]) {
+        for (const type of params.elementTypes) {
+          expect(ql?.split(`${type}["leisure"="park"]["name"](`)).toHaveLength(3);
+        }
+        expect(ql).toContain('(.box; - .native;)->.extra;');
+        if (lon > 0) expect(ql).toContain('(-0.0454500,-180.0000000,0.0454500,-179.9645500)');
+        if (lon < 0) expect(ql).toContain('(-0.0454500,179.9645500,0.0454500,180.0000000)');
+        expect(ql).toContain('make nearby_extra;');
+      }
+    });
+
     it('carries the arm into the center-only query', () => {
       expect(service.buildAroundCenterQuery(PARK)).toBe(CONTAINED_HEAD.join('\n'));
     });
@@ -7254,6 +7304,89 @@ describe('OverpassService containment arm (#113)', () => {
       ]);
       expect(err).toBeInstanceOf(McpError);
       expect(err.message).toContain(`${DEFAULT_ORIGIN}: HTTP 504 (instance fault)`);
+    });
+
+    it.each([
+      { center: false, uncontained: false },
+      { center: false, uncontained: true },
+      { center: true, uncontained: false },
+      { center: true, uncontained: true },
+    ])(
+      'filters only extras before caching, center=$center uncontained=$uncontained (#145)',
+      async ({ center, uncontained }) => {
+        const params = { ...PARK, lat: 0, lon: -179.99, radiusMeters: 5000 };
+        containedQl = service.buildAroundQuery(params);
+        rank = service.buildAroundRankFrom(params);
+        const far = { lat: 0, lon: 179 };
+        const near = { lat: 0, lon: 179.99 };
+        const corner = { lat: 0.04, lon: 179.97 };
+        const body = {
+          version: 0.6,
+          elements: [
+            { type: 'way', id: 1, center: far },
+            { type: 'nearby_extra', id: 1 },
+            { type: 'way', id: 2, center: center ? near : far },
+            { type: 'way', id: 3, center: corner },
+            { type: 'way', id: 4 },
+            ...(center
+              ? []
+              : [
+                  { type: 'nearby_nearest', id: 2 },
+                  { type: 'way', id: 2, geometry: [near, far] },
+                  { type: 'way', id: 3, geometry: [corner] },
+                ]),
+          ],
+        };
+        respond(
+          ...(uncontained ? [refusal(504, OFF)] : []),
+          ...(center ? [pastCeiling] : []),
+          json(body),
+        );
+        const ctx = storeCaller(new Map());
+        const result = await run(ctx);
+        expect(result).toMatchObject({
+          elements: [{ id: 1 }, { id: 2, distanceMeters: expect.closeTo(2223.9, 1) }],
+        });
+        expect(result).toMatchObject({ uncheckedCandidates: 1 });
+        expect(await run(ctx)).toEqual(result);
+        expect(submitted()).toHaveLength(1 + Number(uncontained) + Number(center));
+      },
+    );
+
+    it('shares a large crossing query and caches only the in-radius candidates (#145)', async () => {
+      const params: OverpassAroundParams = {
+        ...PARK,
+        lat: 0,
+        lon: 179.999,
+        radiusMeters: 1000,
+        elementTypes: ['node'],
+      };
+      const ql = service.buildAroundQuery(params);
+      const from = service.buildAroundRankFrom(params);
+      respond(
+        json({
+          version: 0.6,
+          elements: [
+            { type: 'nearby_extra', id: 1 },
+            ...Array.from({ length: 1001 }, (_, id) => ({
+              type: 'node',
+              id: id + 1,
+              lat: 0,
+              // Both round to 1000.0 m. Only the odd ids are inside the circle.
+              lon: id % 2 ? -179.9920066 : -179.9920068,
+            })),
+          ],
+        }),
+      );
+      const ctx = storeCaller(new Map());
+      const requests = Array.from({ length: 5 }, () => service.query(ql, ctx, from));
+      await vi.advanceTimersByTimeAsync(1000);
+      const results = await Promise.all([...requests, service.query(ql, ctx, from)]);
+      for (const result of results) {
+        expect(result.elements).toHaveLength(501);
+        expect(result.elements.every((el) => el.id % 2 === 1)).toBe(true);
+      }
+      expect(submitted()).toEqual([ql]);
     });
 
     it('answers an arm-less response past the read ceiling with the arm-less center query', async () => {

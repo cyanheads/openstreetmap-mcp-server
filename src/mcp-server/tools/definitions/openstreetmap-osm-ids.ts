@@ -51,9 +51,7 @@ export const MAX_OSM_ID = '9223372036854775807';
 
 /** One ref as parsed: its canonical form, or why it has none. */
 export type OsmRefParse =
-  | { kind: 'ref'; ref: string }
-  | { kind: 'malformed' }
-  | { kind: 'out_of_range' };
+  { kind: 'ref'; ref: string } | { kind: 'malformed' } | { kind: 'out_of_range' };
 
 /**
  * Parse one ref against {@link OSM_REF_PATTERN} or {@link AREA_REF_PATTERN} into its canonical
