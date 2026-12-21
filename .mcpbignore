@@ -4,6 +4,9 @@
 /.agents/
 /framework-skills/
 /.cache/
+/.vitest/
+/node_modules/.vitest-cache/
+/.tsbuildinfo*
 /coverage/
 /tests/
 /src/
