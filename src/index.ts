@@ -21,6 +21,7 @@ import { getOverpassService, initOverpassService } from './services/overpass/ove
 await createApp({
   name: 'openstreetmap-mcp-server',
   title: 'openstreetmap-mcp-server',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     openstreetmapSearchPlaces,
     openstreetmapReverseGeocode,
