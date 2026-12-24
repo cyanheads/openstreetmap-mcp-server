@@ -1,6 +1,6 @@
 # openstreetmap-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 15:24:44
+Generated on: 2026-12-24 02:30:05
 
 ```text
 openstreetmap-mcp-server/
@@ -192,7 +192,8 @@ openstreetmap-mcp-server/
 │   │   └── server-config.test.ts
 │   ├── helpers/
 │   │   ├── handler-error.ts
-│   │   └── markdown.ts
+│   │   ├── markdown.ts
+│   │   └── name-hint.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
@@ -216,6 +217,7 @@ openstreetmap-mcp-server/
 │   │       ├── haversine.test.ts
 │   │       ├── normalize-elements.test.ts
 │   │       ├── overpass-error.test.ts
+│   │       ├── overpass-ql.test.ts
 │   │       └── overpass-service.test.ts
 │   ├── tools/
 │   │   ├── openstreetmap-amenity-strays.test.ts

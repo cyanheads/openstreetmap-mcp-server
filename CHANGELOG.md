@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.6](changelog/0.7.x/0.7.6.md) — 2026-12-23
+
+Overpass queries gain snapshot and area freshness metadata, wildcard key existence, broader tag values, folded name hints, and relation-area notices, while Nominatim infers Chinese script fallbacks for regional tags.
+
 ## [0.7.5](changelog/0.7.x/0.7.5.md) — 2026-12-21
 
 Nearby searches cover both sides of the date line, and Nominatim tries the requested script before falling back to the base language.
