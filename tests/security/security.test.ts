@@ -257,45 +257,87 @@ describe('injection attempts — tag values', () => {
         : { south: 47.5, west: -122.5, north: 47.7, east: -122.2 };
 
     it.each(['"', '\\', '[', ']', ';', '(', ')'])(
-      `${definition.name} rejects a later filter's key and value containing %j`,
+      `${definition.name} rejects a later filter's key containing %j`,
       async (character) => {
-        for (const entry of [
-          { key: ` x${character}y ` },
-          { key: 'website', value: ` x${character}y ` },
-        ]) {
-          const result = await runToolContract(definition, {
-            ...geo,
-            tag_key: 'shop',
-            filters: [{ key: 'name' }, entry],
-          });
-          expect(result.isError).toBe(true);
-          expect(result.structuredContent).toMatchObject({
-            error: {
-              data: {
-                reason: 'invalid_tag',
-                recovery: { hint: expect.stringContaining('metacharacters') },
-              },
+        const result = await runToolContract(definition, {
+          ...geo,
+          tag_key: 'shop',
+          filters: [{ key: 'name' }, { key: ` x${character}y ` }],
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'invalid_tag',
+              recovery: { hint: expect.stringContaining('metacharacters') },
             },
-          });
-          const text = result.content
-            .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-            .join('\n');
-          expect(text).toContain('metacharacters');
-          expect(text).toContain('openstreetmap_query_raw');
-          expect(mockBuildAroundQuery).not.toHaveBeenCalled();
-          expect(mockBuildBboxQuery).not.toHaveBeenCalled();
-          expect(mockOverpassQuery).not.toHaveBeenCalled();
-        }
+          },
+        });
+        const text = result.content
+          .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+          .join('\n');
+        expect(text).toContain('metacharacters');
+        expect(text).toContain('openstreetmap_query_raw');
+        expect(mockBuildAroundQuery).not.toHaveBeenCalled();
+        expect(mockBuildBboxQuery).not.toHaveBeenCalled();
+        expect(mockOverpassQuery).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['"', '\\'])(
+      `${definition.name} rejects a later filter's exact value containing %j (#153)`,
+      async (character) => {
+        const result = await runToolContract(definition, {
+          ...geo,
+          tag_key: 'shop',
+          filters: [{ key: 'name' }, { key: 'website', value: ` x${character}y ` }],
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'invalid_tag',
+              recovery: { hint: expect.stringContaining('metacharacters') },
+            },
+          },
+        });
+        const text = result.content
+          .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+          .join('\n');
+        expect(text).toContain('metacharacters');
+        expect(text).toContain('openstreetmap_query_raw');
+        expect(mockBuildAroundQuery).not.toHaveBeenCalled();
+        expect(mockBuildBboxQuery).not.toHaveBeenCalled();
+        expect(mockOverpassQuery).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['[', ']', ';', '(', ')'])(
+      `${definition.name} accepts inert %j in a later filter's exact value (#153)`,
+      async (character) => {
+        const result = await runToolContract(definition, {
+          ...geo,
+          tag_key: 'shop',
+          filters: [{ key: 'name' }, { key: 'website', value: ` x${character}y ` }],
+        });
+        expect(result.isError).not.toBe(true);
+        const builder =
+          definition === openstreetmapQueryNearby ? mockBuildAroundQuery : mockBuildBboxQuery;
+        expect(builder).toHaveBeenCalledWith(
+          expect.objectContaining({
+            filters: [{ tagKey: 'name' }, { tagKey: 'website', tagValue: `x${character}y` }],
+          }),
+        );
       },
     );
 
     /**
-     * #83: a list-item value is escaped into a regex, so the structural rejection has to
-     * run before that escaping in list-item mode too — the escaper never sees a character
-     * that could close the quoted string or the regex group.
+     * #83, #153: a list-item value is escaped into a regex, so quote, backslash, and `;`
+     * (the list separator) are rejected before escaping while `()[]` pass through and are
+     * escaped by `qlRegexLiteral`.
      */
-    it.each(['"', '\\', '[', ']', ';', '(', ')'])(
-      `${definition.name} rejects a list-item value containing %j, primary and filter alike`,
+    it.each(['"', '\\', ';'])(
+      `${definition.name} rejects a list-item value containing %j, primary and filter alike (#153)`,
       async (character) => {
         for (const tag of [
           { tag_key: 'cuisine', tag_value: ` pi${character}za `, tag_value_match: 'list_item' },
@@ -315,6 +357,22 @@ describe('injection attempts — tag values', () => {
           expect(mockBuildAroundQuery).not.toHaveBeenCalled();
           expect(mockBuildBboxQuery).not.toHaveBeenCalled();
           expect(mockOverpassQuery).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it.each(['[', ']', '(', ')'])(
+      `${definition.name} accepts %j in a list-item value, primary and filter alike (#153)`,
+      async (character) => {
+        for (const tag of [
+          { tag_key: 'name', tag_value: ` a${character}b `, tag_value_match: 'list_item' },
+          {
+            amenity: 'cafe',
+            filters: [{ key: 'name', value: ` a${character}b `, match: 'list_item' }],
+          },
+        ]) {
+          const result = await runToolContract(definition, { ...geo, ...tag } as never);
+          expect(result.isError).not.toBe(true);
         }
       },
     );
@@ -383,7 +441,26 @@ describe('injection attempts — tag values', () => {
     expect(mockOverpassQuery).not.toHaveBeenCalled();
   });
 
-  it('query_bbox rejects tag injection metacharacters with invalid_tag (no service call)', async () => {
+  it('query_bbox rejects quote- and backslash-bearing tag injection with invalid_tag (no service call)', async () => {
+    const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapQueryBbox.errors });
+    for (const tag_value of ['peak"\r\n[timeout:1]', 'peak\\"][timeout:1]']) {
+      const input = openstreetmapQueryBbox.input.parse({
+        south: 47.5,
+        west: -122.5,
+        north: 47.7,
+        east: -122.2,
+        tag_key: 'natural',
+        tag_value,
+      });
+      await expect(openstreetmapQueryBbox.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'invalid_tag' },
+      });
+    }
+    expect(mockBuildBboxQuery).not.toHaveBeenCalled();
+    expect(mockOverpassQuery).not.toHaveBeenCalled();
+  });
+
+  it('query_bbox admits inert brackets in quoted exact values without breaking out (#153)', async () => {
     const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapQueryBbox.errors });
     const input = openstreetmapQueryBbox.input.parse({
       south: 47.5,
@@ -393,11 +470,10 @@ describe('injection attempts — tag values', () => {
       tag_key: 'natural',
       tag_value: 'peak\r\n[timeout:1]',
     });
-    await expect(openstreetmapQueryBbox.handler(input, ctx)).rejects.toMatchObject({
-      data: { reason: 'invalid_tag' },
-    });
-    expect(mockBuildBboxQuery).not.toHaveBeenCalled();
-    expect(mockOverpassQuery).not.toHaveBeenCalled();
+    await openstreetmapQueryBbox.handler(input, ctx);
+    expect(mockBuildBboxQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ tagKey: 'natural', tagValue: 'peak\r\n[timeout:1]' }),
+    );
   });
 });
 
@@ -1030,7 +1106,7 @@ describe('markdown injection — content[] rendering (#61)', () => {
             tag_key: 'name',
             tag_value: HOSTILE,
           }),
-        rest: 'within 1000m. Try a larger radius_meters, a different tag, or verify the coordinates.',
+        rest: 'within 1000m. Try a larger radius_meters, a different tag, or verify the coordinates. A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.',
       },
       {
         name: 'openstreetmap_query_bbox',

@@ -16,10 +16,15 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { openstreetmapLookupObjects } from '@/mcp-server/tools/definitions/openstreetmap-lookup-objects.tool.js';
 import { openstreetmapQueryBbox } from '@/mcp-server/tools/definitions/openstreetmap-query-bbox.tool.js';
+import { openstreetmapQueryRaw } from '@/mcp-server/tools/definitions/openstreetmap-query-raw.tool.js';
+import { openstreetmapReverseGeocode } from '@/mcp-server/tools/definitions/openstreetmap-reverse-geocode.tool.js';
+import { openstreetmapSearchPlaces } from '@/mcp-server/tools/definitions/openstreetmap-search-places.tool.js';
 import { initOverpassService } from '@/services/overpass/overpass-service.js';
 import { type WireError, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedCodeSpans, quotedNotice } from '../helpers/markdown.js';
+import { DICKS_FOLDED } from '../helpers/name-hint.js';
 
 const ENDPOINT = 'https://overpass.example/api/interpreter';
 
@@ -216,7 +221,7 @@ function textOf(content: { type: string; text?: string }[]): string {
  * existence check alone on the middle line so it can be copied out whole, then how to read it.
  */
 const R999999999_NOTICE =
-  "Boundary R999999999 did not resolve to an Overpass area, so nothing can be inside it — the ref may name an id that does not exist, an unclosed way, or a relation without a boundary or area-forming tag, or the serving endpoint's area data (as of 2026-09-14T22:47:02Z) may predate the boundary or not cover it. To check the ref, call openstreetmap_query_raw with limit 1 and this query:\n[out:json];(rel(id:999999999););out tags;\nAn empty result means the id is not in the endpoint's OpenStreetMap data; otherwise its tags show what it is. Or scope with the four corner fields instead.";
+  "Boundary R999999999 did not resolve to an Overpass area, so nothing can be inside it — the ref may name an id that does not exist, an unclosed way, or a relation Overpass does not index as an area (it builds relation areas only for multipolygon, boundary, or admin_level relations with name, or relations with postal_code/addr:postcode), or the serving endpoint's area data (as of 2026-09-14T22:47:02Z) may predate the boundary or not cover it. To check the ref, call openstreetmap_query_raw with limit 1 and this query:\n[out:json];(rel(id:999999999););out tags;\nAn empty result means the id is not in the endpoint's OpenStreetMap data; otherwise its tags show what it is. Or scope with the four corner fields instead.";
 
 describe('openstreetmap_query_bbox within scope (#71)', () => {
   let http: ReturnType<typeof createFetchMock>;
@@ -733,15 +738,16 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
    * openstreetmap-name-hint.test.ts; these prove the wiring, one case per branch. An unresolved
    * ref keeps its own notice, which points at the ref rather than the tag.
    */
-  describe('exact-name hint (#136, #143)', () => {
+  describe('exact-name hint (#136, #143, #154)', () => {
     const NAME = { tag_key: 'name', tag_value: "Dick's Drive-In" };
 
-    it("prints Seattle's raw query alone, byte for byte: its bounds cover 12 blocks", async () => {
+    it("prints both routes for Seattle's 12 blocks, byte for byte, with double-backticked raw route and 1 Overpass request (#154)", async () => {
       body = SEATTLE_EMPTY_BODY;
       const result = await runToolContract(openstreetmapQueryBbox, { within: 'R237385', ...NAME });
-      const raw =
-        '[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name"~"Dick\'s Drive-In",i](area.a);out center tags;';
-      const notice = `No name=Dick's Drive-In features found inside R237385. Exact equality on name compares the whole value, case-sensitively. Match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${raw}`;
+      const search =
+        '{"query":"Dick\'s Drive-In","viewbox":{"west":-122.4597,"south":47.481,"east":-122.2244,"north":47.7342},"bounded":true}';
+      const raw = `[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name"~"${DICKS_FOLDED}",i](area.a);out center tags;`;
+      const notice = `No name=Dick's Drive-In features found inside R237385. Exact equality on name compares the whole value, case-sensitively. Search by name with openstreetmap_search_places and these arguments (its viewbox can include matches just outside the boundary), or match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${search}\n${raw}`;
       expect(result.structuredContent).toMatchObject({
         elements: [],
         totalFound: 0,
@@ -750,8 +756,28 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
       });
       const text = textOf(result.content);
       expect(quotedNotice(text)).toBe(notice);
-      expect(quotedCodeSpans(text)).toEqual([raw]);
-      expect(text).toContain(`\`${raw}\``);
+      expect(quotedCodeSpans(text)).toEqual([search, raw]);
+      expect(text).toContain(`\`${search}\``);
+      expect(text).toContain(`\`\`${raw}\`\``);
+      expect(http.calls).toHaveLength(1);
+    });
+
+    it('prints both routes for curly-apostrophe query inside Seattle with folded raw regex and unfolded search_places query (#154)', async () => {
+      body = SEATTLE_EMPTY_BODY;
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R237385',
+        tag_key: 'name',
+        tag_value: 'Dick’s Drive-In',
+      });
+      const search =
+        '{"query":"Dick’s Drive-In","viewbox":{"west":-122.4597,"south":47.481,"east":-122.2244,"north":47.7342},"bounded":true}';
+      const raw = `[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name"~"${DICKS_FOLDED}",i](area.a);out center tags;`;
+      const notice = `No name=Dick’s Drive-In features found inside R237385. Exact equality on name compares the whole value, case-sensitively. Search by name with openstreetmap_search_places and these arguments (its viewbox can include matches just outside the boundary), or match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${search}\n${raw}`;
+      expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
+      const text = textOf(result.content);
+      expect(quotedNotice(text)).toBe(notice);
+      expect(quotedCodeSpans(text)).toEqual([search, raw]);
+      expect(http.calls).toHaveLength(1);
     });
 
     it("prints the search arguments alone over Washington's bounds, with no raw query", async () => {
@@ -884,7 +910,10 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
       for (const surface of [structured.notice, quoted]) {
         expect(surface).toContain('R999999999 did not resolve to an Overpass area');
         expect(surface).toContain('unclosed way');
-        expect(surface).toContain('boundary or area-forming tag');
+        expect(surface).toContain(
+          'a relation Overpass does not index as an area (it builds relation areas only for multipolygon, boundary, or admin_level relations with name, or relations with postal_code/addr:postcode)',
+        );
+        expect(surface).not.toContain('boundary or area-forming tag');
         // #135: an endpoint answers from its own area data, which can be older than the
         // boundary or confined to a regional extract.
         expect(surface).toContain(
@@ -902,6 +931,34 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
       expect(quoted).toContain(R999999999_NOTICE);
       // Distinct from the nothing-matched case, which blames the tag rather than the ref.
       expect(structured.notice).not.toContain('features found inside');
+    });
+
+    it('discloses Overpass relation-area rule for an unnamed forest multipolygon (R9634293) (#150)', async () => {
+      body = UNRESOLVED_BODY;
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R9634293',
+        amenity: 'cafe',
+      });
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toContain('Boundary R9634293 did not resolve to an Overpass area');
+      expect(notice).toContain('postal_code/addr:postcode');
+      expect(notice).toContain('relations with name');
+      expect(notice).not.toContain('boundary or area-forming tag');
+      expect(quotedNotice(textOf(result.content))).toBe(notice);
+    });
+
+    it('discloses map_to_area relation-area limits on query_raw and Nominatim osm_id descriptions (#150)', () => {
+      expect(openstreetmapQueryRaw.description).toContain('rel(<id>);map_to_area selects nothing');
+      expect(openstreetmapQueryRaw.description).toContain('unnamed multipolygons');
+      const nominatimOsmIdDescs = [
+        openstreetmapSearchPlaces.output.shape.results.element.shape.osm_id.description,
+        openstreetmapReverseGeocode.output.shape.result.shape.osm_id.description,
+        openstreetmapLookupObjects.output.shape.results.element.shape.osm_id.description,
+      ];
+      for (const desc of nominatimOsmIdDescs) {
+        expect(desc).toContain('rel(<osm_id>);map_to_area selects nothing');
+        expect(desc).toContain('unnamed multipolygons');
+      }
     });
 
     it('still echoes the scope so the caller can see which ref failed', async () => {

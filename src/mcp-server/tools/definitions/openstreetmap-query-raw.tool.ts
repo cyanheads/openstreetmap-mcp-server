@@ -13,6 +13,7 @@ import {
   withoutCapturedBody,
 } from '@/services/overpass/overpass-error.js';
 import {
+  extractOverpassSnapshotDate,
   OVERPASS_QL_DEFAULT_MAXSIZE_BYTES,
   OVERPASS_QL_MAXSIZE_PATTERN,
   OVERPASS_QL_OUT_JSON_PATTERN,
@@ -155,7 +156,7 @@ function buildWithheldNotice(entries: WithheldElement[], budget: number): string
 export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
   title: 'Execute a raw Overpass QL query',
   description:
-    'Run an arbitrary Overpass QL query for anything the convenience tools cannot express: multi-type or union queries, relation membership, historical queries, regex tag matching. The query must include [out:json], e.g. "[out:json][timeout:15];node[\\"natural\\"=\\"peak\\"](47.5,-122.5,47.7,-122.2);out body;"; scope to an OSM boundary with rel(<id>);map_to_area->.a; or way(<id>);map_to_area->.a; then (area.a) on each statement (the 2400000000 way-area offset is gone since Overpass 0.7.57; openstreetmap_query_bbox takes the same scope as within, without QL). The response is one page: page with limit and offset, and read totalFound and truncated for the whole match. Every element arrives whole unless max_element_bytes is set; an element over it then has its members, nodes or geometry withheld whole, and withheldNotice says how to fetch it back. For plain "near X" or "in this area" questions use openstreetmap_query_nearby or openstreetmap_query_bbox.',
+    'Run an arbitrary Overpass QL query for anything the convenience tools cannot express: multi-type or union queries, relation membership, historical queries, regex tag matching. The query must include [out:json], e.g. "[out:json][timeout:15];node[\\"natural\\"=\\"peak\\"](47.5,-122.5,47.7,-122.2);out body;"; scope to an OSM boundary with rel(<id>);map_to_area->.a; or way(<id>);map_to_area->.a; then (area.a) on each statement (the 2400000000 way-area offset is gone since Overpass 0.7.57; rel(<id>);map_to_area selects nothing for relations without an Overpass area such as unnamed multipolygons; openstreetmap_query_bbox takes the same scope as within, without QL). The response is one page: page with limit and offset, and read totalFound and truncated for the whole match. Every element arrives whole unless max_element_bytes is set; an element over it then has its members, nodes or geometry withheld whole, and withheldNotice says how to fetch it back. For plain "near X" or "in this area" questions use openstreetmap_query_nearby or openstreetmap_query_bbox.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -210,11 +211,17 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
       .describe(
         'Number of elements returned on this page. See totalFound for the full match count.',
       ),
+    snapshot_date: z
+      .string()
+      .optional()
+      .describe(
+        'Historical snapshot timestamp requested by a [date:...] settings directive. When present, elements reflect OSM as of this time while data_timestamp still reports the endpoint’s current database freshness. Absent for current-data queries and empty [date:""].',
+      ),
     data_timestamp: z
       .string()
       .optional()
       .describe(
-        'OSM data freshness timestamp from the Overpass response. Absent when the endpoint reported no freshness metadata.',
+        'OSM data freshness timestamp from the Overpass response. On a [date:...] snapshot query this still reports the endpoint’s current database time rather than snapshot_date. Absent when the endpoint reported no freshness metadata.',
       ),
     attribution: z
       .string()
@@ -228,6 +235,12 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
       .string()
       .describe(
         'The Overpass QL string as sent to the API (after any timeout or maxsize injection).',
+      ),
+    areasTimestamp: z
+      .string()
+      .optional()
+      .describe(
+        'Freshness of the Overpass area database, rebuilt on its own schedule and so lagging data_timestamp. Present only when the query read the area database (e.g. map_to_area, is_in, area) and the endpoint reported it.',
       ),
     totalFound: z.number().describe('Total elements returned by Overpass before limit truncation.'),
     truncated: z
@@ -288,6 +301,7 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
 
   enrichmentTrailer: {
     effectiveQuery: { label: 'Effective Query' },
+    areasTimestamp: { label: 'Areas Data As Of' },
     totalFound: { label: 'Total Found' },
     truncated: { label: 'Results Truncated' },
     nextOffset: { label: 'Next Offset' },
@@ -537,6 +551,8 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
           });
 
     const dataTimestamp = response.osm3s?.timestamp_osm_base;
+    const areasTimestamp = response.osm3s?.timestamp_areas_base;
+    const snapshotDate = extractOverpassSnapshotDate(ql);
 
     ctx.log.info('Overpass raw results', {
       total: allElements.length,
@@ -546,6 +562,7 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
 
     ctx.enrich({
       effectiveQuery: ql,
+      ...(areasTimestamp ? { areasTimestamp } : {}),
       totalFound: allElements.length,
       truncated,
       ...(response.servedBy ? { servingEndpoint: response.servedBy } : {}),
@@ -589,6 +606,7 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
     return {
       elements,
       total_elements: elements.length,
+      ...(snapshotDate ? { snapshot_date: snapshotDate } : {}),
       ...(dataTimestamp ? { data_timestamp: dataTimestamp } : {}),
       attribution: ATTRIBUTION,
     };
@@ -598,7 +616,12 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
     const lines: string[] = [
       `**${result.total_elements} element${result.total_elements === 1 ? '' : 's'} returned**`,
     ];
-    if (result.data_timestamp) {
+    if (result.snapshot_date) {
+      lines.push(`**Snapshot as of:** ${escapeMarkdownText(result.snapshot_date)}`);
+      if (result.data_timestamp) {
+        lines.push(`**Database as of:** ${result.data_timestamp}`);
+      }
+    } else if (result.data_timestamp) {
       lines.push(`**Data as of:** ${result.data_timestamp}`);
     }
     lines.push('');

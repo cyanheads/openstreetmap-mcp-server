@@ -15,7 +15,7 @@ import { getOverpassService } from '@/services/overpass/overpass-service.js';
 import { clampLimit, limitNoticeField } from './openstreetmap-limit.js';
 import { renderNoticeMarkdown } from './openstreetmap-markdown-escape.js';
 import { nameSearchHint } from './openstreetmap-name-hint.js';
-import { tagRetryHint } from './openstreetmap-tag-hint.js';
+import { joinedValueHint, tagRetryHint } from './openstreetmap-tag-hint.js';
 import {
   describeTagChain,
   invalidTagMessage,
@@ -42,10 +42,14 @@ const CENTER_RANKED_NOTICE =
 const CONTAINMENT_UNCHECKED_NOTICE =
   'Areas containing the point were not checked because the Overpass endpoint could not run the area lookup; an area around the point is listed only where its outline lies within radius_meters.';
 
+/** The caveat on a confirmed-empty page when relations were searched and containment ran (#150). */
+const RELATION_AREA_CAVEAT_NOTICE =
+  'A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.';
+
 export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
   title: 'Find OSM features near a point',
   description:
-    'Find OSM features within a radius of a point via the Overpass API, the tool for "what is near X?" questions. Filter with amenity, or with tag_key plus an optional tag_value, ANDing up to five more filters; every feature returns with its full OSM tag set (no extratags flag here) or the keys tag_keys lists, sorted nearest-first by distance_meters. An area containing the point, such as the park or city it lies in, matches at 0 m whatever the radius.',
+    'Find OSM features within a radius of a point via the Overpass API, the tool for "what is near X?" questions. Filter with amenity, or with tag_key plus an optional tag_value, ANDing up to five more filters; every feature returns with its full OSM tag set (no extratags flag here) or the keys tag_keys lists, sorted nearest-first by distance_meters. Containing closed ways and area-indexed relations (named multipolygon, boundary, or admin_level relations, or postal codes) match at 0 m whatever the radius; unnamed multipolygon relations match only when their outline falls inside radius_meters.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { latitude: 'lat', longitude: 'lon', radius_m: 'radius_meters' },
 
@@ -65,7 +69,7 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
         .string()
         .optional()
         .describe(
-          'OSM amenity tag value (e.g. "hospital", "pharmacy", "restaurant", "atm"), shortcut for tag_key="amenity". Exactly one primary mode is required: this or tag_key, never both. Many categories live under other keys — tourism (museums, hotels, viewpoints), leisure (parks, pitches, playgrounds), shop (supermarkets), historic (castles, memorials), natural (beaches, peaks); query those with tag_key and tag_value.',
+          'OSM amenity tag value (e.g. "hospital", "pharmacy", "restaurant", "atm"), or "*" for any amenity; shortcut for tag_key="amenity". Exactly one primary mode is required: this or tag_key, never both. Many categories live under other keys — tourism (museums, hotels, viewpoints), leisure (parks, pitches, playgrounds), shop (supermarkets), historic (castles, memorials), natural (beaches, peaks); query those with tag_key and tag_value.',
         ),
       tag_key: z
         .string()
@@ -77,7 +81,7 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
         .string()
         .optional()
         .describe(
-          'Literal value paired with tag_key for exact equality (e.g., "park", "supermarket"); omit for key existence. Exact equality misses semicolon-list values (cuisine=pizza;italian); tag_value_match "list_item" catches them. Explicit empty or whitespace-only values are invalid. Keys and values are trimmed; blank unused fields are ignored in amenity mode.',
+          'Literal value paired with tag_key for exact equality (e.g., "park", "supermarket"); omit (or pass "*" on primary feature keys like amenity or shop) for key existence. Exact equality misses semicolon-list values (cuisine=pizza;italian); tag_value_match "list_item" catches them. Explicit empty or whitespace-only values are invalid. Keys and values are trimmed; blank unused fields are ignored in amenity mode.',
         ),
       tag_value_match: z
         .enum(['exact', 'list_item'])
@@ -98,7 +102,7 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
                 .string()
                 .optional()
                 .describe(
-                  'Literal value to match. Omit for key existence; an explicitly blank value is invalid. Trimmed before matching.',
+                  'Literal value to match. Omit (or pass "*" on primary feature keys) for key existence; an explicitly blank value is invalid. Trimmed before matching.',
                 ),
               match: z
                 .enum(['exact', 'list_item'])
@@ -113,7 +117,7 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
         .max(5)
         .optional()
         .describe(
-          'Up to five additional filters, ANDed with the required primary amenity or tag_key filter in input order. Omitted or [] adds no conditions. Exact values miss semicolon-list values; set match "list_item" on the entry. Keys must be unique after trimming; keys and values must not contain Overpass QL metacharacters (" \\ [ ] ; ( )).',
+          'Up to five additional filters, ANDed with the required primary amenity or tag_key filter in input order. Omitted or [] adds no conditions. Exact values miss semicolon-list values; set match "list_item" on the entry. Keys must be unique after trimming and disallow Overpass QL metacharacters (" \\ [ ] ; ( )); exact values disallow " and \\; list_item values also disallow ;.',
         ),
       element_types: z
         .array(z.enum(['node', 'way', 'relation']))
@@ -263,9 +267,9 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
       reason: 'invalid_tag',
       code: JsonRpcErrorCode.ValidationError,
       severity: 'notice',
-      when: 'Tag modes conflict or are missing, a key or supplied value is blank, keys repeat after trimming, a list_item match has no value, or a filter carries Overpass QL metacharacters.',
+      when: 'Tag modes conflict or are missing, a key or supplied value is blank, keys repeat after trimming, a list_item match has no value, or a key or value carries disallowed Overpass QL metacharacters (" \\ [ ] ; ( ) in keys; " \\ in exact values; " \\ ; in list_item values).',
       recovery:
-        'Provide either amenity (e.g., "hospital") or tag_key (e.g., "shop"); omit tag_value for key existence or supply a nonblank literal value for equality. Use at most five additional filters with unique trimmed keys; omit an entry value for existence, never send a blank value. A list_item match needs a value and never applies to amenity; use tag_key "amenity" instead. Tag keys and values must be literal text without Overpass QL metacharacters (" \\ [ ] ; ( )); use openstreetmap_query_raw for arbitrary Overpass QL.',
+        'Provide either amenity (e.g., "hospital") or tag_key (e.g., "shop"); omit tag_value for key existence or supply a nonblank literal value for equality. Use at most five additional filters with unique trimmed keys; omit an entry value for existence, never send a blank value. A list_item match needs a value and never applies to amenity; use tag_key "amenity" instead. Keys disallow Overpass QL metacharacters (" \\ [ ] ; ( )); exact values disallow " and \\; list_item values disallow ", \\, and ;; use openstreetmap_query_raw for arbitrary Overpass QL.',
     },
     {
       reason: 'query_timeout',
@@ -476,19 +480,22 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
      * `ctx.enrich.notice()` keeps only its last write, so the page's one notice is composed
      * here and written once. The tag hint — a primary key's conventional spelling (#124) or a
      * stray amenity's key (#84) — replaces the generic advice on an empty page, follows the
-     * paging notice, and stands alone on a page of matches. When nothing matched an exact name,
-     * the name-search hint (#136) follows it; that hint ends on its routes, each a line of its
-     * own, so a sentence after it starts a new line.
+     * paging notice, and stands alone on a page of matches. On a confirmed-empty page, the
+     * joined-value hint (#152) follows it, then the name-search hint (#136); that hint ends on
+     * its routes, each a line of its own, so a sentence after it starts a new line.
      */
     const tagHint = tagRetryHint(resolved);
     const total = allPois.length;
     const confirmedEmpty = total === 0 && !response.uncheckedCandidates;
+    const joinedHint = confirmedEmpty
+      ? joinedValueHint(resolved, Boolean(input.amenity?.trim()))
+      : undefined;
     const nameHint = confirmedEmpty ? nameSearchHint(resolved, around) : undefined;
     let notice = tagHint;
     if (limited.length === 0) {
       if (confirmedEmpty) {
         notice = `No ${effectiveTag} features found within ${input.radius_meters}m. ${
-          [tagHint, nameHint].filter(Boolean).join(' ') ||
+          [tagHint, joinedHint, nameHint].filter(Boolean).join(' ') ||
           'Try a larger radius_meters, a different tag, or verify the coordinates.'
         }`;
       } else if (total > 0) {
@@ -507,6 +514,9 @@ export const openstreetmapQueryNearby = tool('openstreetmap_query_nearby', {
       }
     }
     const trailing = [
+      confirmedEmpty && !response.containmentUnchecked && input.element_types.includes('relation')
+        ? RELATION_AREA_CAVEAT_NOTICE
+        : undefined,
       response.rankedByCenter ? CENTER_RANKED_NOTICE : undefined,
       response.containmentUnchecked ? CONTAINMENT_UNCHECKED_NOTICE : undefined,
       response.uncheckedCandidates

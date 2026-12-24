@@ -15,7 +15,7 @@ import { openstreetmapQueryBbox } from '@/mcp-server/tools/definitions/openstree
 import { openstreetmapQueryNearby } from '@/mcp-server/tools/definitions/openstreetmap-query-nearby.tool.js';
 import { initOverpassService } from '@/services/overpass/overpass-service.js';
 import type { OverpassElement } from '@/services/overpass/types.js';
-import { markdownText } from '../helpers/markdown.js';
+import { markdownText, quotedNotice } from '../helpers/markdown.js';
 
 const ENDPOINT = 'https://overpass.example/api/interpreter';
 /** How the response names `ENDPOINT` on both surfaces (#91). */
@@ -267,6 +267,56 @@ for (const { definition, geo, query: queryFor } of cases) {
         ql: String.raw`["k"]["v"~"(^|;) *a\\.b\\* *(;|$)"]`,
         echo: 'k, v∋a.b*',
       },
+      // #152: * as key existence on primary feature keys (and literal on non-primary keys).
+      { tag: { amenity: '*' }, ql: '["amenity"]', echo: 'amenity' },
+      { tag: { amenity: ' * ' }, ql: '["amenity"]', echo: 'amenity' },
+      {
+        tag: { tag_key: 'shop', tag_value: '*', tag_value_match: 'list_item' as const },
+        ql: '["shop"]',
+        echo: 'shop',
+      },
+      {
+        tag: {
+          amenity: 'cafe',
+          filters: [{ key: 'shop', value: '*', match: 'list_item' as const }],
+        },
+        ql: '["amenity"="cafe"]["shop"]',
+        echo: 'amenity=cafe, shop',
+      },
+      { tag: { tag_key: 'name', tag_value: '*' }, ql: '["name"="*"]', echo: 'name=*' },
+      {
+        tag: { tag_key: 'name', tag_value: '*', tag_value_match: 'list_item' as const },
+        ql: String.raw`["name"~"(^|;) *\\* *(;|$)"]`,
+        echo: 'name∋*',
+      },
+      // #153: ()[]; in exact values, ()[] escaped in list_item values, and #152 + #153 combined.
+      {
+        tag: { tag_key: 'name', tag_value: 'HEYTEA (South Lake Union)' },
+        ql: '["name"="HEYTEA (South Lake Union)"]',
+        echo: 'name=HEYTEA (South Lake Union)',
+      },
+      {
+        tag: {
+          tag_key: 'name',
+          tag_value: 'HEYTEA (South Lake Union)',
+          tag_value_match: 'list_item' as const,
+        },
+        ql: String.raw`["name"~"(^|;) *HEYTEA \\(South Lake Union\\) *(;|$)"]`,
+        echo: 'name∋HEYTEA (South Lake Union)',
+      },
+      {
+        tag: { tag_key: 'cuisine', tag_value: 'pizza;italian' },
+        ql: '["cuisine"="pizza;italian"]',
+        echo: 'cuisine=pizza;italian',
+      },
+      {
+        tag: {
+          amenity: '*',
+          filters: [{ key: 'name', value: 'HEYTEA (South Lake Union)' }],
+        },
+        ql: '["amenity"]["name"="HEYTEA (South Lake Union)"]',
+        echo: 'amenity, name=HEYTEA (South Lake Union)',
+      },
     ])('emits the entire literal chain on both surfaces: $echo', async ({ tag, ql, echo }) => {
       const result = await runToolContract(definition, {
         ...geo,
@@ -304,9 +354,14 @@ for (const { definition, geo, query: queryFor } of cases) {
       { amenity: 'cafe', filters: [{ key: 'name' }, { key: ' name ', value: 'Cafe' }] },
       { amenity: 'cafe', filters: [{ key: 'name' }, { key: 'website', value: 'x\\y' }] },
       { tag_key: 'shop', filters: [{ key: 'name' }, { key: ' website][' }] },
-      // #83: the metacharacter set in list-item mode. Its full table, and every value-less
-      // list-item form, are resolveTagInput's (openstreetmap-tag-input.test.ts).
+      // #83, #152, #153: list-item rejections across primary and filter entries.
       { tag_key: 'cuisine', tag_value: 'pi"za', tag_value_match: 'list_item' as const },
+      { tag_key: 'cuisine', tag_value: 'pizza;italian', tag_value_match: 'list_item' as const },
+      {
+        amenity: 'restaurant',
+        filters: [{ key: 'cuisine', value: 'pizza;italian', match: 'list_item' as const }],
+      },
+      { amenity: '*', tag_value_match: 'list_item' as const },
     ])('rejects invalid domain input before HTTP with recovery: %j', async (tag) => {
       const result = await runToolContract(definition, { ...geo, ...tag });
       expect(result.isError).toBe(true);
@@ -547,13 +602,17 @@ for (const { definition, geo, query: queryFor } of cases) {
         definition === openstreetmapQueryNearby
           ? 'Try a larger radius_meters, a different tag, or verify the coordinates.'
           : 'Try a larger bbox, a different tag, or verify the coordinates.';
+      const relationCaveat =
+        definition === openstreetmapQueryNearby
+          ? ' A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.'
+          : '';
 
       it.each([{ amenity: 'museum' }, { tag_key: 'amenity', tag_value: 'museum' }])(
         'replaces the generic advice on an empty page, on both surfaces: %j',
         async (tag) => {
           elements = [];
           const result = await runToolContract(definition, { ...geo, ...tag });
-          const notice = `No amenity=museum features found ${scope}. ${HINT}`;
+          const notice = `No amenity=museum features found ${scope}. ${HINT}${relationCaveat}`;
           expect(result.isError).not.toBe(true);
           expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
           expect(textOf(result)).toContain(`> ${notice}`);
@@ -613,7 +672,7 @@ for (const { definition, geo, query: queryFor } of cases) {
           tag_value: 'museum',
           tag_value_match: 'list_item',
         });
-        const notice = `No amenity∋museum features found ${scope}. ${HINT}`;
+        const notice = `No amenity∋museum features found ${scope}. ${HINT}${relationCaveat}`;
         expect(result.isError).not.toBe(true);
         expect(result.structuredContent).toMatchObject({
           elements: [],
@@ -639,7 +698,7 @@ for (const { definition, geo, query: queryFor } of cases) {
         elements = [];
         const empty = await runToolContract(definition, { ...geo, ...tag });
         expect(empty.structuredContent).toMatchObject({
-          notice: `No ${echo} features found ${scope}. ${generic}`,
+          notice: `No ${echo} features found ${scope}. ${generic}${relationCaveat}`,
         });
         expect(textOf(empty)).not.toContain('In OpenStreetMap');
 
@@ -649,6 +708,94 @@ for (const { definition, geo, query: queryFor } of cases) {
         expect(page.structuredContent).not.toHaveProperty('notice');
         expect(textOf(page)).not.toContain('In OpenStreetMap');
       });
+    });
+
+    /**
+     * #152 + #153: joined primary-key values draw a literal-string explanation on confirmed-empty
+     * results only (never on matches or past-end pages), with list_item guidance for `;` and no
+     * contradictory `#124` whitespace respelling.
+     */
+    describe('joined-value empty-result notice (#152, #153)', () => {
+      const scope =
+        definition === openstreetmapQueryNearby ? 'within 1000m' : 'in the specified bounding box';
+      const relationCaveat =
+        definition === openstreetmapQueryNearby
+          ? ' A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.'
+          : '';
+
+      it.each([
+        {
+          label: 'comma-joined amenity shortcut',
+          tag: { amenity: 'cafe,restaurant' },
+          echo: 'amenity=cafe,restaurant',
+          expected:
+            'amenity=cafe,restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"].',
+        },
+        {
+          label: 'spaced comma-joined amenity shortcut (no cafe,_restaurant spelling hint)',
+          tag: { amenity: 'cafe, restaurant' },
+          echo: 'amenity=cafe, restaurant',
+          expected:
+            'amenity=cafe, restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"].',
+        },
+        {
+          label: 'pipe-joined amenity shortcut',
+          tag: { amenity: 'cafe|restaurant' },
+          echo: 'amenity=cafe|restaurant',
+          expected:
+            'amenity=cafe|restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"].',
+        },
+        {
+          label: 'semicolon-joined amenity shortcut (#152 + #153)',
+          tag: { amenity: 'cafe;restaurant' },
+          echo: 'amenity=cafe;restaurant',
+          expected:
+            'amenity=cafe;restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"]. To match one item inside a semicolon-delimited tag, pass one value as tag_value with tag_key "amenity" and tag_value_match "list_item".',
+        },
+        {
+          label: 'semicolon-joined primary filters[] entry',
+          tag: { tag_key: 'building', filters: [{ key: 'shop', value: 'bakery;deli' }] },
+          echo: 'building, shop=bakery;deli',
+          expected:
+            'shop=bakery;deli was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["shop"~"^(bakery|deli)$"]. To match one item inside a semicolon-delimited tag, pass one value with match "list_item" on that filter.',
+        },
+      ])('explains $label on confirmed-empty on both surfaces', async ({ tag, echo, expected }) => {
+        elements = [];
+        const result = await runToolContract(definition, { ...geo, ...tag });
+        const notice = `No ${echo} features found ${scope}. ${expected}${relationCaveat}`;
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
+        expect(quotedNotice(textOf(result))).toBe(notice);
+        expect(notice).not.toContain('cafe,_restaurant');
+      });
+
+      it('omits the joined-value hint on matches and past-end pages', async () => {
+        const matched = await runToolContract(definition, { ...geo, amenity: 'cafe,restaurant' });
+        expect(matched.structuredContent).toMatchObject({ totalFound: 1 });
+        expect(matched.structuredContent).not.toHaveProperty('notice');
+
+        const past = await runToolContract(definition, {
+          ...geo,
+          amenity: 'cafe,restaurant',
+          offset: 5,
+        });
+        expect((past.structuredContent as { notice?: string }).notice).not.toContain(
+          'matched as one literal string',
+        );
+      });
+
+      if (definition === openstreetmapQueryBbox) {
+        it('keeps the unresolved-boundary notice instead of emitting joinedValueHint', async () => {
+          elements = [{ type: 'count', id: 0, tags: { total: '0' } } as unknown as OverpassElement];
+          const result = await runToolContract(openstreetmapQueryBbox, {
+            within: 'R999999999',
+            amenity: 'cafe,restaurant',
+          });
+          const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+          expect(notice).toContain('Boundary R999999999 did not resolve to an Overpass area');
+          expect(notice).not.toContain('matched as one literal string');
+        });
+      }
     });
   });
 }

@@ -3,12 +3,24 @@
  * @module tests/tools/openstreetmap-query-raw.tool.test
  */
 
+import type { Context } from '@cyanheads/mcp-ts-core';
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createInMemoryStorage,
+  createMockContext,
+  getEnrichment,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openstreetmapQueryRaw } from '@/mcp-server/tools/definitions/openstreetmap-query-raw.tool.js';
-import { CACHE_MAX_BYTES, CACHE_MAX_ELEMENTS } from '@/services/overpass/overpass-service.js';
+import {
+  CACHE_MAX_BYTES,
+  CACHE_MAX_ELEMENTS,
+  OverpassService,
+} from '@/services/overpass/overpass-service.js';
 import type { OverpassElement, OverpassResponse } from '@/services/overpass/types.js';
 import {
   type ContractError,
@@ -2258,6 +2270,393 @@ describe('openstreetmapQueryRaw', () => {
       expect(text).toContain('changeset: 145678901');
       expect(text).toContain('user: osm_mapper');
       expect(text).toContain('uid: 42');
+    });
+
+    it('renders Snapshot as of and Database as of when snapshot_date is present (#149)', () => {
+      const withBoth = textOf(
+        openstreetmapQueryRaw.format!({
+          elements: [{ type: 'node', id: 1 }],
+          total_elements: 1,
+          snapshot_date: '2020-01-01T00:00:00Z',
+          data_timestamp: '2026-12-24T01:39:02Z',
+          attribution: 'Data © OpenStreetMap contributors, ODbL 1.0',
+        }),
+      );
+      expect(withBoth).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+      expect(withBoth).toContain('**Database as of:** 2026-12-24T01:39:02Z');
+      expect(withBoth).not.toContain('**Data as of:**');
+
+      const snapshotOnly = textOf(
+        openstreetmapQueryRaw.format!({
+          elements: [{ type: 'node', id: 1 }],
+          total_elements: 1,
+          snapshot_date: '2020-01-01T00:00:00Z',
+          attribution: 'Data © OpenStreetMap contributors, ODbL 1.0',
+        }),
+      );
+      expect(snapshotOnly).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+      expect(snapshotOnly).not.toContain('Database as of');
+      expect(snapshotOnly).not.toContain('Data as of');
+    });
+  });
+
+  describe('non-snapshot and non-area characterization (pre-#149/#151 baseline)', () => {
+    it('renders Data as of and omits snapshot_date and areasTimestamp on a plain query', async () => {
+      const result = await runToolContract(openstreetmapQueryRaw, { query: VALID_QUERY });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        data_timestamp: '2025-03-01T12:00:00Z',
+        total_elements: 1,
+      });
+      expect(result.structuredContent).not.toHaveProperty('snapshot_date');
+      expect(result.structuredContent).not.toHaveProperty('areasTimestamp');
+      const text = textOf(result.content);
+      expect(text).toContain('**Data as of:** 2025-03-01T12:00:00Z');
+      expect(text).not.toContain('Snapshot as of');
+      expect(text).not.toContain('Database as of');
+      expect(text).not.toContain('Areas Data As Of');
+    });
+
+    it('omits all freshness headers when osm3s is absent on a plain query', async () => {
+      mockQuery.mockResolvedValue(responseWithoutTimestamp);
+      const result = await runToolContract(openstreetmapQueryRaw, { query: VALID_QUERY });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).not.toHaveProperty('data_timestamp');
+      expect(result.structuredContent).not.toHaveProperty('snapshot_date');
+      expect(result.structuredContent).not.toHaveProperty('areasTimestamp');
+      const text = textOf(result.content);
+      expect(text).not.toContain('Data as of');
+      expect(text).not.toContain('Snapshot as of');
+      expect(text).not.toContain('Database as of');
+      expect(text).not.toContain('Areas Data As Of');
+    });
+  });
+
+  describe('[date:] snapshot disclosure (#149)', () => {
+    /** Captured from overpass-api.de on a `[date:"2020-01-01T00:00:00Z"]` query. */
+    const historicalResponse: OverpassResponse = {
+      version: 0.6,
+      osm3s: {
+        timestamp_osm_base: '2026-12-24T01:39:02Z',
+        copyright:
+          'The data included in this document is from www.openstreetmap.org. The data is made available under ODbL.',
+      },
+      elements: [
+        {
+          type: 'node',
+          id: 323588303,
+          lat: 45.5228714,
+          lon: -122.6787628,
+          tags: { amenity: 'toilets', fee: 'no', wheelchair: 'yes' },
+        },
+        {
+          type: 'node',
+          id: 580219227,
+          lat: 45.526708,
+          lon: -122.6759815,
+          tags: { amenity: 'toilets', name: 'The Portland Loo', website: 'http://theloo.biz/' },
+        },
+      ],
+    };
+
+    const DATE_QUERY =
+      '[out:json][timeout:60][date:"2020-01-01T00:00:00Z"];node[amenity=toilets](45.51,-122.69,45.53,-122.66);out meta;';
+
+    it('returns snapshot_date, keeps data_timestamp, and renders Snapshot as of + Database as of', async () => {
+      mockQuery.mockResolvedValue(historicalResponse);
+      const result = await runToolContract(openstreetmapQueryRaw, {
+        query: DATE_QUERY,
+        limit: 2,
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        snapshot_date: '2020-01-01T00:00:00Z',
+        data_timestamp: '2026-12-24T01:39:02Z',
+        total_elements: 2,
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+      expect(text).toContain('**Database as of:** 2026-12-24T01:39:02Z');
+      expect(text).not.toContain('**Data as of:**');
+    });
+
+    it('renders Snapshot as of without Database as of when endpoint omits osm3s', async () => {
+      mockQuery.mockResolvedValue(responseWithoutTimestamp);
+      const result = await runToolContract(openstreetmapQueryRaw, { query: DATE_QUERY });
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        snapshot_date: '2020-01-01T00:00:00Z',
+      });
+      expect(result.structuredContent).not.toHaveProperty('data_timestamp');
+      const text = textOf(result.content);
+      expect(text).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+      expect(text).not.toContain('Database as of');
+      expect(text).not.toContain('Data as of');
+    });
+
+    it('preserves snapshot_date on empty match, offset past end, and limit-clamped responses', async () => {
+      // Empty match
+      mockQuery.mockResolvedValue({ ...historicalResponse, elements: [] });
+      const empty = await runToolContract(openstreetmapQueryRaw, { query: DATE_QUERY });
+      expect(empty.isError).not.toBe(true);
+      expect(empty.structuredContent).toMatchObject({
+        snapshot_date: '2020-01-01T00:00:00Z',
+        total_elements: 0,
+      });
+      expect(textOf(empty.content)).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+
+      // Offset past end
+      mockQuery.mockResolvedValue(historicalResponse);
+      const pastEnd = await runToolContract(openstreetmapQueryRaw, {
+        query: DATE_QUERY,
+        offset: 50,
+      });
+      expect(pastEnd.isError).not.toBe(true);
+      expect(pastEnd.structuredContent).toMatchObject({
+        snapshot_date: '2020-01-01T00:00:00Z',
+        total_elements: 0,
+      });
+      expect(textOf(pastEnd.content)).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+      expect(textOf(pastEnd.content)).toContain('Offset 50 is past the end');
+
+      // Cap reached (limit > 500 clamped)
+      const clamped = await runToolContract(openstreetmapQueryRaw, {
+        query: DATE_QUERY,
+        limit: 600,
+      });
+      expect(clamped.isError).not.toBe(true);
+      expect(clamped.structuredContent).toMatchObject({
+        snapshot_date: '2020-01-01T00:00:00Z',
+        limitNotice: expect.any(String),
+      });
+      expect(textOf(clamped.content)).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+    });
+
+    it('omits snapshot_date when cleared by [date:""] or only present in comments/body', async () => {
+      mockQuery.mockResolvedValue(historicalResponse);
+      for (const query of [
+        '[out:json][date:"2020-01-01T00:00:00Z"][date:""];node(1);out;',
+        "[out:json][date:''];node(1);out;",
+        '/* [date:"2012-01-01T00:00:00Z"] */[out:json];node(1);out;',
+        '[out:json];node["note"="[date:\\"2020-01-01T00:00:00Z\\"]"];out;',
+      ]) {
+        const result = await runToolContract(openstreetmapQueryRaw, { query });
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).not.toHaveProperty('snapshot_date');
+        expect(textOf(result.content)).toContain('**Data as of:** 2026-12-24T01:39:02Z');
+        expect(textOf(result.content)).not.toContain('Snapshot as of');
+      }
+    });
+
+    it('escapes markdown characters in snapshot_date on content[] while keeping structuredContent raw', async () => {
+      mockQuery.mockResolvedValue(historicalResponse);
+      const rawDate = '2020*01*_01_[x](y)';
+      const result = await runToolContract(openstreetmapQueryRaw, {
+        query: `[out:json][date:"${rawDate}"];node(1);out;`,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ snapshot_date: rawDate });
+      const text = textOf(result.content);
+      expect(text).toContain(`**Snapshot as of:** ${escapeMarkdownInline(rawDate)}`);
+      expect(markdownText(text)).toContain(`Snapshot as of: ${rawDate}`);
+    });
+
+    it('still surfaces query_unsupported recovery hint when endpoint lacks attic data', async () => {
+      mockQuery.mockRejectedValue(
+        new McpError(
+          JsonRpcErrorCode.ServiceUnavailable,
+          'No configured Overpass endpoint holds the data this query reads: https://overpass.example (no attic data).',
+          { reason: 'query_unsupported' },
+        ),
+      );
+      const err = await wireError(
+        openstreetmapQueryRaw,
+        { query: DATE_QUERY },
+        { tenantId: 'test' },
+      );
+      expect(err.data.reason).toBe('query_unsupported');
+      expect(err.data.recovery?.hint).toContain('drop the [date:], [diff:], or [adiff:]');
+      expect(err.text).toContain('drop the [date:], [diff:], or [adiff:]');
+    });
+
+    it('rejects a [date:] query missing [out:json] at preflight with query_error', async () => {
+      const err = await wireError(
+        openstreetmapQueryRaw,
+        { query: '[date:"2020-01-01T00:00:00Z"];node(1);out;' },
+        { tenantId: 'test' },
+      );
+      expect(err.data.reason).toBe('query_error');
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('areasTimestamp enrichment (#151)', () => {
+    /** Captured from overpass-api.de on a `map_to_area` query. */
+    const areaResponse: OverpassResponse = {
+      version: 0.6,
+      osm3s: {
+        timestamp_osm_base: '2026-12-24T01:39:02Z',
+        timestamp_areas_base: '2026-12-23T21:48:51Z',
+        copyright:
+          'The data included in this document is from www.openstreetmap.org. The data is made available under ODbL.',
+      },
+      elements: [
+        {
+          type: 'node',
+          id: 419519151,
+          lat: 47.685326,
+          lon: -122.336602,
+          tags: { amenity: 'drinking_water', fountain: 'bubbler' },
+        },
+        {
+          type: 'node',
+          id: 581066552,
+          lat: 47.599047,
+          lon: -122.328199,
+          tags: { amenity: 'drinking_water', note: 'Inside Union Station' },
+        },
+        {
+          type: 'node',
+          id: 763004590,
+          lat: 47.6276524,
+          lon: -122.3671992,
+          tags: { amenity: 'drinking_water', check_date: '2026-02-02' },
+        },
+      ],
+    };
+
+    const AREA_QUERY =
+      '[out:json][timeout:25];rel(237385);map_to_area->.a;node[amenity=drinking_water](area.a);out 3;';
+
+    it('reports areasTimestamp on structuredContent and content[] when timestamp_areas_base is present', async () => {
+      mockQuery.mockResolvedValue(areaResponse);
+      const result = await runToolContract(openstreetmapQueryRaw, {
+        query: AREA_QUERY,
+        limit: 3,
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        data_timestamp: '2026-12-24T01:39:02Z',
+        areasTimestamp: '2026-12-23T21:48:51Z',
+        total_elements: 3,
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('**Data as of:** 2026-12-24T01:39:02Z');
+      expect(markdownText(text)).toContain('Areas Data As Of: 2026-12-23T21:48:51Z');
+    });
+
+    it('omits areasTimestamp when absent, empty string, or osm3s is missing', async () => {
+      for (const response of [
+        responseWithTimestamp,
+        {
+          ...responseWithTimestamp,
+          osm3s: { timestamp_osm_base: '2026-12-24T01:39:02Z', timestamp_areas_base: '' },
+        },
+        responseWithoutTimestamp,
+      ]) {
+        mockQuery.mockResolvedValue(response);
+        const result = await runToolContract(openstreetmapQueryRaw, { query: VALID_QUERY });
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).not.toHaveProperty('areasTimestamp');
+        expect(textOf(result.content)).not.toContain('Areas Data As Of');
+      }
+    });
+
+    it('composes areasTimestamp alongside snapshot_date on [date:] + map_to_area queries (#149 + #151)', async () => {
+      mockQuery.mockResolvedValue(areaResponse);
+      const query =
+        '[out:json][timeout:25][date:"2020-01-01T00:00:00Z"];rel(237385);map_to_area->.a;node[amenity=drinking_water](area.a);out 2;';
+      const result = await runToolContract(openstreetmapQueryRaw, { query, limit: 2 });
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        snapshot_date: '2020-01-01T00:00:00Z',
+        data_timestamp: '2026-12-24T01:39:02Z',
+        areasTimestamp: '2026-12-23T21:48:51Z',
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+      expect(text).toContain('**Database as of:** 2026-12-24T01:39:02Z');
+      expect(text).not.toContain('**Data as of:**');
+      expect(markdownText(text)).toContain('Areas Data As Of: 2026-12-23T21:48:51Z');
+    });
+
+    it('preserves areasTimestamp and snapshot_date across cached re-paging through real OverpassService', async () => {
+      const http = createFetchMock([
+        {
+          method: 'POST',
+          match: (req) => new URL(req.url).origin === 'https://overpass-api.de',
+          respond: Response.json(areaResponse),
+        },
+      ]);
+      const realService = new OverpassService({} as AppConfig, createInMemoryStorage());
+      const sharedCtx = createMockContext({
+        tenantId: 'cache-paging-test',
+        errors: openstreetmapQueryRaw.errors,
+      });
+      mockQuery.mockImplementation((ql, callCtx) =>
+        realService.query(ql, { ...(callCtx as Context), state: sharedCtx.state }),
+      );
+
+      http.install();
+      try {
+        const query =
+          '[out:json][timeout:25][date:"2020-01-01T00:00:00Z"];rel(237385);map_to_area->.a;node[amenity=drinking_water](area.a);out 3;';
+
+        const page1 = await runToolContract(openstreetmapQueryRaw, { query, limit: 2, offset: 0 });
+        expect(page1.isError).not.toBe(true);
+        expect(http.calls).toHaveLength(1);
+        expect(page1.structuredContent).toMatchObject({
+          snapshot_date: '2020-01-01T00:00:00Z',
+          data_timestamp: '2026-12-24T01:39:02Z',
+          areasTimestamp: '2026-12-23T21:48:51Z',
+          total_elements: 2,
+          totalFound: 3,
+          truncated: true,
+          nextOffset: 2,
+        });
+        expect(markdownText(textOf(page1.content))).toContain(
+          'Areas Data As Of: 2026-12-23T21:48:51Z',
+        );
+
+        // Page 2 must read from the real OverpassService ctx.state cache (no 2nd HTTP call).
+        const page2 = await runToolContract(openstreetmapQueryRaw, { query, limit: 2, offset: 2 });
+        expect(page2.isError).not.toBe(true);
+        expect(http.calls).toHaveLength(1);
+        expect(page2.structuredContent).toMatchObject({
+          snapshot_date: '2020-01-01T00:00:00Z',
+          data_timestamp: '2026-12-24T01:39:02Z',
+          areasTimestamp: '2026-12-23T21:48:51Z',
+          total_elements: 1,
+          totalFound: 3,
+          truncated: false,
+        });
+        expect(textOf(page2.content)).toContain('**Snapshot as of:** 2020-01-01T00:00:00Z');
+        expect(textOf(page2.content)).toContain('**Database as of:** 2026-12-24T01:39:02Z');
+        expect(markdownText(textOf(page2.content))).toContain(
+          'Areas Data As Of: 2026-12-23T21:48:51Z',
+        );
+
+        // Offset past end also reads cache and preserves metadata.
+        const page3 = await runToolContract(openstreetmapQueryRaw, { query, limit: 2, offset: 10 });
+        expect(page3.isError).not.toBe(true);
+        expect(http.calls).toHaveLength(1);
+        expect(page3.structuredContent).toMatchObject({
+          snapshot_date: '2020-01-01T00:00:00Z',
+          data_timestamp: '2026-12-24T01:39:02Z',
+          areasTimestamp: '2026-12-23T21:48:51Z',
+          total_elements: 0,
+        });
+        expect(markdownText(textOf(page3.content))).toContain(
+          'Areas Data As Of: 2026-12-23T21:48:51Z',
+        );
+      } finally {
+        http.restore();
+        realService.dispose();
+      }
     });
   });
 });

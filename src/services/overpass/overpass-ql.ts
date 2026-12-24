@@ -58,11 +58,205 @@ export const OVERPASS_QL_DEFAULT_MAXSIZE_BYTES = 268_435_456;
  */
 export const OVERPASS_QL_MAXSIZE_PATTERN = /\[\s*maxsize\s*:/;
 
+/** ASCII whitespace per Overpass QL's C++ `isspace` lexer rule (` `, `\t`, `\n`, `\v`, `\f`, `\r`). */
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+/** ASCII identifier character for Overpass QL settings keys (`[A-Za-z0-9_]`). */
+function isIdentChar(code: number): boolean {
+  return (
+    (code >= 97 && code <= 122) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 48 && code <= 57) ||
+    code === 95
+  );
+}
+
 /**
- * The POSIX ERE specials a tag value can still carry once the tag validator has rejected
- * `" \ [ ] ; ( )`. `}` is absent: with every `{` escaped it can close no interval.
+ * Advances past ASCII whitespace and Overpass QL comments (`/* ... *\/` and `// ...`).
+ * Unterminated block comments consume to EOF.
  */
-const ERE_SPECIALS = /[.^$*+?{|]/g;
+function skipTrivia(ql: string, start: number): number {
+  const len = ql.length;
+  let i = start;
+  while (i < len) {
+    const code = ql.charCodeAt(i);
+    if (isAsciiWhitespace(code)) {
+      i++;
+      continue;
+    }
+    if (code === 47 /* / */ && i + 1 < len) {
+      const next = ql.charCodeAt(i + 1);
+      if (next === 42 /* * */) {
+        const end = ql.indexOf('*/', i + 2);
+        i = end === -1 ? len : end + 2;
+        continue;
+      }
+      if (next === 47 /* / */) {
+        i += 2;
+        while (i < len) {
+          const c = ql.charCodeAt(i);
+          if (c === 10 /* \n */ || c === 13 /* \r */) break;
+          i++;
+        }
+        continue;
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+/** Skips a single- or double-quoted Overpass QL string, honoring backslash escapes. */
+function skipQuotedString(ql: string, start: number): number {
+  const len = ql.length;
+  const quote = ql.charCodeAt(start);
+  let i = start + 1;
+  while (i < len) {
+    const code = ql.charCodeAt(i);
+    if (code === 92 /* \ */) {
+      i += 2;
+      continue;
+    }
+    if (code === quote) return i + 1;
+    i++;
+  }
+  return len;
+}
+
+/**
+ * Reads a single- or double-quoted Overpass QL string starting at `start`, unescaping
+ * backslash-escaped characters. Returns `undefined` when the string is unterminated.
+ */
+function readQuotedString(ql: string, start: number): { value: string; next: number } | undefined {
+  const len = ql.length;
+  const quote = ql.charCodeAt(start);
+  let i = start + 1;
+  let chunkStart = i;
+  let parts: string[] | undefined;
+
+  while (i < len) {
+    const code = ql.charCodeAt(i);
+    if (code === 92 /* \ */) {
+      if (i + 1 >= len) return undefined;
+      parts ??= [];
+      if (i > chunkStart) parts.push(ql.slice(chunkStart, i));
+      parts.push(ql.charAt(i + 1));
+      i += 2;
+      chunkStart = i;
+      continue;
+    }
+    if (code === quote) {
+      let value: string;
+      if (parts) {
+        if (i > chunkStart) parts.push(ql.slice(chunkStart, i));
+        value = parts.join('');
+      } else {
+        value = ql.slice(chunkStart, i);
+      }
+      return { value, next: i + 1 };
+    }
+    i++;
+  }
+  return undefined;
+}
+
+/** Advances past the closing `]` of a settings directive, respecting comments and strings. */
+function skipToCloseBracket(ql: string, start: number): number {
+  const len = ql.length;
+  let i = start;
+  while (i < len) {
+    i = skipTrivia(ql, i);
+    if (i >= len) return len;
+    const code = ql.charCodeAt(i);
+    if (code === 93 /* ] */) return i + 1;
+    if (code === 34 /* " */ || code === 39 /* ' */) {
+      i = skipQuotedString(ql, i);
+      continue;
+    }
+    i++;
+  }
+  return len;
+}
+
+/**
+ * Extracts the active `[date:...]` snapshot timestamp from a query's leading Overpass QL
+ * settings block (#149), in one linear pass without regex backtracking.
+ *
+ * Scans only before the first top-level `;` outside `/* ... *\/` block comments, `// ...`
+ * line comments, and quoted strings. Matches Overpass's own lexer rules: comments inside
+ * brackets act as whitespace, the `date` keyword is lowercase, single or double quotes are
+ * accepted, the last `[date:...]` wins across repeated directives, and an empty `[date:""]`
+ * or `[date:'']` clears any earlier snapshot date and returns `undefined`.
+ */
+export function extractOverpassSnapshotDate(ql: string): string | undefined {
+  const len = ql.length;
+  let i = 0;
+  let snapshotDate: string | undefined;
+
+  while (i < len) {
+    i = skipTrivia(ql, i);
+    if (i >= len) break;
+
+    const code = ql.charCodeAt(i);
+    if (code === 59 /* ; */) break;
+
+    if (code === 34 /* " */ || code === 39 /* ' */) {
+      i = skipQuotedString(ql, i);
+      continue;
+    }
+
+    if (code !== 91 /* [ */) {
+      i++;
+      continue;
+    }
+
+    i = skipTrivia(ql, i + 1);
+    const keyStart = i;
+    while (i < len && isIdentChar(ql.charCodeAt(i))) i++;
+
+    if (i - keyStart !== 4 || ql.slice(keyStart, i) !== 'date') {
+      i = skipToCloseBracket(ql, i);
+      continue;
+    }
+
+    i = skipTrivia(ql, i);
+    if (i >= len || ql.charCodeAt(i) !== 58 /* : */) {
+      i = skipToCloseBracket(ql, i);
+      continue;
+    }
+
+    i = skipTrivia(ql, i + 1);
+    if (i >= len) break;
+
+    const quote = ql.charCodeAt(i);
+    if (quote !== 34 /* " */ && quote !== 39 /* ' */) {
+      i = skipToCloseBracket(ql, i);
+      continue;
+    }
+
+    const parsed = readQuotedString(ql, i);
+    if (!parsed) break;
+    i = skipTrivia(ql, parsed.next);
+
+    if (i < len && ql.charCodeAt(i) === 93 /* ] */) {
+      i++;
+      snapshotDate = parsed.value.length > 0 ? parsed.value : undefined;
+    } else {
+      i = skipToCloseBracket(ql, i);
+    }
+  }
+
+  return snapshotDate;
+}
+
+/**
+ * The POSIX ERE specials a tag value can carry once the tag validator has rejected `"` and `\`
+ * (and `;` in `list_item` mode). `}` is absent: with every `{` escaped it can close no interval.
+ * `-` is only special inside `[...]`, which cannot open once `[` is escaped.
+ */
+const ERE_SPECIALS = /[.^$*+?{|()[\]]/g;
 
 /**
  * A validated tag value written to match itself literally inside a quoted Overpass QL regex.

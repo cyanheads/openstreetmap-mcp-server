@@ -22,7 +22,7 @@ import {
   MAX_OSM_ID,
   parseOsmRef,
 } from './openstreetmap-osm-ids.js';
-import { tagRetryHint } from './openstreetmap-tag-hint.js';
+import { joinedValueHint, tagRetryHint } from './openstreetmap-tag-hint.js';
 import {
   crossTagModes,
   describeTagChain,
@@ -211,7 +211,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         .string()
         .optional()
         .describe(
-          'OSM amenity tag value shortcut (e.g. "cafe", "bench", "hospital"). Exactly one primary mode is required: this or tag_key, never both. Many categories live under other keys — tourism (museums, hotels, viewpoints), leisure (parks, pitches, playgrounds), shop (supermarkets), historic (castles, memorials), natural (beaches, peaks); query those with tag_key and tag_value.',
+          'OSM amenity tag value shortcut (e.g. "cafe", "bench", "hospital"), or "*" for any amenity. Exactly one primary mode is required: this or tag_key, never both. Many categories live under other keys — tourism (museums, hotels, viewpoints), leisure (parks, pitches, playgrounds), shop (supermarkets), historic (castles, memorials), natural (beaches, peaks); query those with tag_key and tag_value.',
         ),
       tag_key: z
         .string()
@@ -223,7 +223,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         .string()
         .optional()
         .describe(
-          'Literal value paired with tag_key for exact equality (e.g., "park", "supermarket"); omit for key existence. Exact equality misses semicolon-list values (cuisine=pizza;italian); tag_value_match "list_item" catches them. Explicit empty or whitespace-only values are invalid. Keys and values are trimmed; blank unused fields are ignored in amenity mode.',
+          'Literal value paired with tag_key for exact equality (e.g., "park", "supermarket"); omit (or pass "*" on primary feature keys like amenity or shop) for key existence. Exact equality misses semicolon-list values (cuisine=pizza;italian); tag_value_match "list_item" catches them. Explicit empty or whitespace-only values are invalid. Keys and values are trimmed; blank unused fields are ignored in amenity mode.',
         ),
       tag_value_match: z
         .enum(['exact', 'list_item'])
@@ -244,7 +244,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
                 .string()
                 .optional()
                 .describe(
-                  'Literal value to match. Omit for key existence; an explicitly blank value is invalid. Trimmed before matching.',
+                  'Literal value to match. Omit (or pass "*" on primary feature keys) for key existence; an explicitly blank value is invalid. Trimmed before matching.',
                 ),
               match: z
                 .enum(['exact', 'list_item'])
@@ -259,7 +259,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         .max(5)
         .optional()
         .describe(
-          'Up to five additional filters, ANDed with the required primary amenity or tag_key filter in input order. Omitted or [] adds no conditions. Exact values miss semicolon-list values; set match "list_item" on the entry. Keys must be unique after trimming; keys and values must not contain Overpass QL metacharacters (" \\ [ ] ; ( )).',
+          'Up to five additional filters, ANDed with the required primary amenity or tag_key filter in input order. Omitted or [] adds no conditions. Exact values miss semicolon-list values; set match "list_item" on the entry. Keys must be unique after trimming and disallow Overpass QL metacharacters (" \\ [ ] ; ( )); exact values disallow " and \\; list_item values also disallow ;.',
         ),
       element_types: z
         .array(z.enum(['node', 'way', 'relation']))
@@ -429,9 +429,9 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       reason: 'invalid_tag',
       code: JsonRpcErrorCode.ValidationError,
       severity: 'notice',
-      when: 'Tag modes conflict or are missing, a key or supplied value is blank, keys repeat after trimming, a list_item match has no value, or a filter carries Overpass QL metacharacters.',
+      when: 'Tag modes conflict or are missing, a key or supplied value is blank, keys repeat after trimming, a list_item match has no value, or a key or value carries disallowed Overpass QL metacharacters (" \\ [ ] ; ( ) in keys; " \\ in exact values; " \\ ; in list_item values).',
       recovery:
-        'Provide either amenity (e.g., "hospital") or tag_key (e.g., "shop"); omit tag_value for key existence or supply a nonblank literal value for equality. Use at most five additional filters with unique trimmed keys; omit an entry value for existence, never send a blank value. A list_item match needs a value and never applies to amenity; use tag_key "amenity" instead. Tag keys and values must be literal text without Overpass QL metacharacters (" \\ [ ] ; ( )); use openstreetmap_query_raw for arbitrary Overpass QL.',
+        'Provide either amenity (e.g., "hospital") or tag_key (e.g., "shop"); omit tag_value for key existence or supply a nonblank literal value for equality. Use at most five additional filters with unique trimmed keys; omit an entry value for existence, never send a blank value. A list_item match needs a value and never applies to amenity; use tag_key "amenity" instead. Keys disallow Overpass QL metacharacters (" \\ [ ] ; ( )); exact values disallow " and \\; list_item values disallow ", \\, and ;; use openstreetmap_query_raw for arbitrary Overpass QL.',
     },
     {
       reason: 'query_timeout',
@@ -671,8 +671,8 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
      * here and written once. The tag hint — a primary key's conventional spelling (#124) or a
      * stray amenity's key (#84) — replaces the generic advice on an empty page, follows the
      * paging notice, and stands alone on a page of matches; an unresolved boundary keeps its
-     * own notice, which points at the ref rather than the tag. When nothing matched an exact
-     * name, the name-search hint (#136) follows the tag hint.
+     * own notice, which points at the ref rather than the tag. On a confirmed-empty page, the
+     * joined-value hint (#152) follows the tag hint, then the name-search hint (#136).
      */
     const tagHint = tagRetryHint(resolved);
     let notice = tagHint;
@@ -683,7 +683,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
          * Never a bare zero: a ref that reached no area is a different problem from a
          * boundary that holds nothing, and sends the caller somewhere else entirely. The
          * check goes to Overpass: Nominatim indexes neither unclosed ways nor relations
-         * without boundary tags, so openstreetmap_lookup_objects misses the cases named.
+         * without an Overpass area, so openstreetmap_lookup_objects misses the cases named.
          * `map_to_area` reads the endpoint's own area data, rebuilt on its schedule and
          * confined to its extract, so a boundary newer than that data or outside it fails
          * too (#135); the data's date is given only when the page carries it. The query
@@ -692,14 +692,15 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
          */
         const check = existenceCheckQuery([scope.ref]);
         const asOf = areasTimestamp ? ` (as of ${areasTimestamp})` : '';
-        notice = `Boundary ${scope.ref} did not resolve to an Overpass area, so nothing can be inside it — the ref may name an id that does not exist, an unclosed way, or a relation without a boundary or area-forming tag, or the serving endpoint's area data${asOf} may predate the boundary or not cover it. To check the ref, call openstreetmap_query_raw with limit 1 and this query:\n${check}\nAn empty result means the id is not in the endpoint's OpenStreetMap data; otherwise its tags show what it is. Or scope with the four corner fields instead.`;
+        notice = `Boundary ${scope.ref} did not resolve to an Overpass area, so nothing can be inside it — the ref may name an id that does not exist, an unclosed way, or a relation Overpass does not index as an area (it builds relation areas only for multipolygon, boundary, or admin_level relations with name, or relations with postal_code/addr:postcode), or the serving endpoint's area data${asOf} may predate the boundary or not cover it. To check the ref, call openstreetmap_query_raw with limit 1 and this query:\n${check}\nAn empty result means the id is not in the endpoint's OpenStreetMap data; otherwise its tags show what it is. Or scope with the four corner fields instead.`;
       } else if (total === 0) {
         const hintScope =
           'areaRef' in scope && areaScope?.bounds
             ? { areaRef: scope.areaRef, bounds: areaScope.bounds }
             : scope;
+        const joinedHint = joinedValueHint(resolved, Boolean(input.amenity?.trim()));
         notice = `No ${effectiveTag} features found ${scope.label}. ${
-          [tagHint, nameSearchHint(resolved, hintScope)].filter(Boolean).join(' ') ||
+          [tagHint, joinedHint, nameSearchHint(resolved, hintScope)].filter(Boolean).join(' ') ||
           ('areaRef' in scope
             ? 'Try a different tag, or a boundary that encloses more.'
             : 'Try a larger bbox, a different tag, or verify the coordinates.')

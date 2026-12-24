@@ -19,6 +19,7 @@ import type {
 } from '@/services/overpass/types.js';
 import { pacerShed, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedCodeSpans, quotedNotice } from '../helpers/markdown.js';
+import { DASH_SPACE_GROUP, DICKS_FOLDED } from '../helpers/name-hint.js';
 
 // --- service mock --------------------------------------------------------
 
@@ -428,13 +429,12 @@ describe('openstreetmapQueryBbox', () => {
    * (openstreetmap-name-hint.test.ts); these prove the wiring, one case per branch. The `within`
    * branches are in openstreetmap-within-scope.tool.test.ts.
    */
-  describe('exact-name hint (#136)', () => {
+  describe('exact-name hint (#136, #154)', () => {
     const box = { south: 47.5935, west: -122.3894, north: 47.6475, east: -122.3092 };
     const NAME = { tag_key: 'name', tag_value: "Dick's Drive-In" };
     const SEARCH =
       '{"query":"Dick\'s Drive-In","viewbox":{"west":-122.3894,"south":47.5935,"east":-122.3092,"north":47.6475},"bounded":true}';
-    const RAW =
-      '[out:json][timeout:25];nwr["name"~"Dick\'s Drive-In",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;';
+    const RAW = `[out:json][timeout:25];nwr["name"~"${DICKS_FOLDED}",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`;
     const HINT = `Exact equality on name compares the whole value, case-sensitively. Search by name with openstreetmap_search_places and these arguments, or match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${SEARCH}\n${RAW}`;
 
     /** Both surfaces carry `notice`, and each route reads back from `content[]` as one code span. */
@@ -447,7 +447,10 @@ describe('openstreetmapQueryBbox', () => {
       const text = textOf(result.content);
       expect(quotedNotice(text)).toBe(notice);
       expect(quotedCodeSpans(text)).toEqual(routes);
-      for (const route of routes) expect(text).toContain(`\`${route}\``);
+      for (const route of routes) {
+        const fence = route.includes('`') ? '``' : '`';
+        expect(text).toContain(`${fence}${route}${fence}`);
+      }
     }
 
     it('replaces the generic advice with both routes over the corners', async () => {
@@ -471,8 +474,7 @@ describe('openstreetmapQueryBbox', () => {
         east: -179.5,
         ...NAME,
       });
-      const raw =
-        '[out:json][timeout:25];(nwr["name"~"Dick\'s Drive-In",i](-17,179.5,-16,180);nwr["name"~"Dick\'s Drive-In",i](-17,-180,-16,-179.5););out center tags;';
+      const raw = `[out:json][timeout:25];(nwr["name"~"${DICKS_FOLDED}",i](-17,179.5,-16,180);nwr["name"~"${DICKS_FOLDED}",i](-17,-180,-16,-179.5););out center tags;`;
       expectNotice(
         result,
         `No name=Dick's Drive-In features found in the specified bounding box. Exact equality on name compares the whole value, case-sensitively. Match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${raw}`,
@@ -505,6 +507,59 @@ describe('openstreetmapQueryBbox', () => {
       const result = await runToolContract(openstreetmapQueryBbox, { ...box, ...NAME });
       expect(result.structuredContent).toMatchObject({ totalFound: 1 });
       expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('escapes parentheses and brackets while folding spaces in printed name-search raw queries (#153, #154)', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        ...box,
+        tag_key: 'name',
+        tag_value: 'HEYTEA (South Lake Union) [1]',
+      });
+      const expectedRaw = `[out:json][timeout:25];nwr["name"~"HEYTEA${DASH_SPACE_GROUP}\\\\(South${DASH_SPACE_GROUP}Lake${DASH_SPACE_GROUP}Union\\\\)${DASH_SPACE_GROUP}\\\\[1\\\\]",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`;
+      expect((result.structuredContent as { notice?: string }).notice).toContain(expectedRaw);
+      expect(quotedCodeSpans(textOf(result.content))).toContain(expectedRaw);
+    });
+
+    it('folds curly apostrophe on raw query while keeping search_places literal (#154)', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        ...box,
+        tag_key: 'name',
+        tag_value: 'Dick’s Drive-In',
+      });
+      const curlySearch =
+        '{"query":"Dick’s Drive-In","viewbox":{"west":-122.3894,"south":47.5935,"east":-122.3092,"north":47.6475},"bounded":true}';
+      expectNotice(
+        result,
+        `No name=Dick’s Drive-In features found in the specified bounding box. Exact equality on name compares the whole value, case-sensitively. Search by name with openstreetmap_search_places and these arguments, or match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${curlySearch}\n${RAW}`,
+        [curlySearch, RAW],
+      );
+    });
+  });
+
+  describe('joined-value hint composition (#152)', () => {
+    const box = { south: 47.5935, west: -122.3894, north: 47.6475, east: -122.3092 };
+
+    it('composes tagHint, joinedHint, and nameHint in order on confirmed-empty bbox', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        ...box,
+        tag_key: 'Amenity',
+        tag_value: 'cafe, restaurant',
+        filters: [{ key: 'name', value: "Dick's Drive-In" }],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      const tagIdx = notice.indexOf('retry with amenity=cafe, restaurant');
+      const joinedIdx = notice.indexOf(
+        'Amenity=cafe, restaurant was matched as one literal string.',
+      );
+      const nameIdx = notice.indexOf('Exact equality on name compares the whole value');
+      expect(tagIdx).toBeGreaterThan(-1);
+      expect(joinedIdx).toBeGreaterThan(tagIdx);
+      expect(nameIdx).toBeGreaterThan(joinedIdx);
+      expect(notice).not.toContain('cafe,_restaurant');
+      expect(quotedNotice(textOf(result.content))).toBe(notice);
     });
   });
 

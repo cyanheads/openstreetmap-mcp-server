@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  joinedValueHint,
   PRIMARY_FEATURE_KEYS,
   tagRetryHint,
 } from '@/mcp-server/tools/definitions/openstreetmap-tag-hint.js';
@@ -180,7 +181,108 @@ describe('tagRetryHint', () => {
     },
     { label: 'an address key', input: { tag_key: 'Addr:Street', tag_value: 'Main Street' } },
     { label: 'an inherited object key', input: { tag_key: 'Constructor', tag_value: 'X' } },
+    { label: 'a spaced comma-joined amenity (#152)', input: { amenity: 'cafe, restaurant' } },
+    { label: 'a capitalized comma-joined amenity (#152)', input: { amenity: 'Cafe, Restaurant' } },
+    { label: 'a spaced pipe-joined amenity (#152)', input: { amenity: 'cafe | restaurant' } },
+    {
+      label: 'a spaced semicolon-joined primary tag (#152 + #153)',
+      input: { tag_key: 'amenity', tag_value: 'cafe; restaurant' },
+    },
+    {
+      label: 'a spaced joined filter value (#152)',
+      input: { tag_key: 'building', filters: [{ key: 'shop', value: 'bakery, deli' }] },
+    },
   ])('returns nothing for $label', ({ input }) => {
     expect(tagRetryHint(resolved(input))).toBeUndefined();
+  });
+
+  it('still respells a capitalized primary key while keeping its joined value unspelled (#152)', () => {
+    expect(tagRetryHint(resolved({ tag_key: 'Amenity', tag_value: 'cafe, restaurant' }))).toBe(
+      spelling('amenity=cafe, restaurant'),
+    );
+  });
+});
+
+describe('joinedValueHint (#152)', () => {
+  it('explains comma-joined primary values with one-call-per-value and query_raw advice', () => {
+    expect(joinedValueHint(resolved({ amenity: 'cafe,restaurant' }), true)).toBe(
+      'amenity=cafe,restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"].',
+    );
+  });
+
+  it('explains pipe-joined primary values and normalizes spaced parts in the regex example', () => {
+    expect(joinedValueHint(resolved({ amenity: 'Fast Food | Cafe' }), true)).toBe(
+      'amenity=Fast Food | Cafe was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(fast_food|cafe)$"].',
+    );
+  });
+
+  it('adds tag_key="amenity" + tag_value + tag_value_match="list_item" advice for semicolon on amenity shortcut (#152 + #153)', () => {
+    expect(joinedValueHint(resolved({ amenity: 'cafe;restaurant' }), true)).toBe(
+      'amenity=cafe;restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"]. To match one item inside a semicolon-delimited tag, pass one value as tag_value with tag_key "amenity" and tag_value_match "list_item".',
+    );
+  });
+
+  it('adds tag_value_match="list_item" advice for semicolon on primary tag_key', () => {
+    expect(
+      joinedValueHint(resolved({ tag_key: 'amenity', tag_value: 'cafe;restaurant' }), false),
+    ).toBe(
+      'amenity=cafe;restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"]. To match one item inside a semicolon-delimited tag, pass one value with tag_value_match "list_item".',
+    );
+  });
+
+  it('adds match="list_item" advice for semicolon on a filters[] primary key', () => {
+    expect(
+      joinedValueHint(
+        resolved({
+          tag_key: 'building',
+          filters: [{ key: 'shop', value: 'bakery;deli' }],
+        }),
+        false,
+      ),
+    ).toBe(
+      'shop=bakery;deli was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["shop"~"^(bakery|deli)$"]. To match one item inside a semicolon-delimited tag, pass one value with match "list_item" on that filter.',
+    );
+  });
+
+  it('names only the joined entry when paired with non-joined filters', () => {
+    expect(
+      joinedValueHint(
+        resolved({
+          amenity: 'cafe, restaurant',
+          filters: [{ key: 'name', value: "Dick's Drive-In" }],
+        }),
+        true,
+      ),
+    ).toBe(
+      'amenity=cafe, restaurant was matched as one literal string. To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ["amenity"~"^(cafe|restaurant)$"].',
+    );
+  });
+
+  it('falls back to the canonical regex example when a joined value has fewer than two parts or line breaks', () => {
+    expect(joinedValueHint(resolved({ amenity: 'cafe,' }), true)).toContain(
+      '["amenity"~"^(cafe|restaurant)$"]',
+    );
+    expect(joinedValueHint(resolved({ amenity: 'cafe,\nrestaurant' }), true)).toContain(
+      '["amenity"~"^(cafe|restaurant)$"]',
+    );
+  });
+
+  it.each([
+    { label: 'ordinary primary value', input: { amenity: 'cafe' } },
+    { label: 'primary key existence', input: { tag_key: 'amenity' } },
+    {
+      label: 'non-primary semicolon value (cuisine)',
+      input: { tag_key: 'cuisine', tag_value: 'pizza;italian' },
+    },
+    {
+      label: 'non-primary comma value (name)',
+      input: { tag_key: 'name', tag_value: 'Smith, Jones & Co' },
+    },
+    {
+      label: 'non-primary semicolon value (opening_hours)',
+      input: { tag_key: 'opening_hours', tag_value: 'Mo-Fr 09:00-17:00; Sa 10:00-14:00' },
+    },
+  ])('returns nothing for $label', ({ input }) => {
+    expect(joinedValueHint(resolved(input))).toBeUndefined();
   });
 });

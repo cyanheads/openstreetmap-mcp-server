@@ -715,9 +715,24 @@ describe('advertised search-mode requirement', () => {
  *
  * Re-measured at 62,235 B (+509 B) for #146. The three Nominatim tools disclose
  * omitted fallbacks in languageNotice and classify a persistent HTTP 414 as request_too_long.
+ *
+ * Re-measured at 64,048 B (+1,813 B) for #149, #150, #151, #152, and #153. 428 B are #149 on
+ * openstreetmap_query_raw: the optional `snapshot_date` output field (312 B) and `data_timestamp`
+ * noting it still reports the endpoint's current database time on a `[date:...]` snapshot query
+ * (116 B). 585 B are #150: `osm_id` on the three Nominatim tools (111 B each, 333 B total) and
+ * openstreetmap_query_raw's description (108 B) noting `rel(<id>);map_to_area` selects nothing
+ * for relations without an Overpass area such as unnamed multipolygons, plus
+ * openstreetmap_query_nearby's description (+144 B) clarifying which containing ways and relations
+ * match at 0 m versus outline-in-radius. 264 B are #151 on openstreetmap_query_raw: the optional
+ * `areasTimestamp` enrichment field. 254 B are #152 on openstreetmap_query_nearby and
+ * openstreetmap_query_bbox (127 B each): `amenity`, `tag_value`, and `filters[].value` noting `"*"`
+ * resolves to key existence on primary feature keys. 282 B are #153 on the same two tools (141 B
+ * each): `filters` and `invalid_tag`'s `when` stating the per-context metacharacter rules
+ * (`" \ [ ] ; ( )` in keys; `" \` in exact values; `" \ ;` in `list_item` values). #154 and #155
+ * add 0 B to the advertised schema.
  */
 describe('advertised catalog budget', () => {
-  const ADVERTISED_TEXT_CEILING_BYTES = 62_235;
+  const ADVERTISED_TEXT_CEILING_BYTES = 64_048;
 
   const definitions = [
     openstreetmapSearchPlaces,

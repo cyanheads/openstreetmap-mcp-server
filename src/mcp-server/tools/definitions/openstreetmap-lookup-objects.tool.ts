@@ -65,7 +65,7 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
               .number()
               .optional()
               .describe(
-                'OSM object ID. Pass "R"/"W" + this id as within on openstreetmap_query_bbox to search inside this boundary. The same scope in openstreetmap_query_raw is rel(<osm_id>);map_to_area->.a; or way(<osm_id>);map_to_area->.a; then (area.a) on each statement.',
+                'OSM object ID. Pass "R"/"W" + this id as within on openstreetmap_query_bbox to search inside this boundary. The same scope in openstreetmap_query_raw is rel(<osm_id>);map_to_area->.a; or way(<osm_id>);map_to_area->.a; then (area.a) on each statement (rel(<osm_id>);map_to_area selects nothing for relations without an Overpass area, e.g. unnamed multipolygons).',
               ),
             lat: z.number().describe('Latitude in WGS84 decimal degrees.'),
             lon: z.number().describe('Longitude in WGS84 decimal degrees.'),

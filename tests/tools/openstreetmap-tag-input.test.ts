@@ -171,7 +171,7 @@ describe('resolveTagInput', () => {
     });
   });
 
-  describe('error: invalid_chars (Overpass QL metacharacters) — #14', () => {
+  describe('error: invalid_chars (Overpass QL metacharacters) — #14, #153', () => {
     // Injection repro from the issue: a literal `"` closes ["key"="value"] and injects a
     // second filter (amenity=cafe + name=Cafe Bee) instead of matching a literal value.
     const INJECTION = 'cafe"]["name"="Cafe Bee';
@@ -192,24 +192,58 @@ describe('resolveTagInput', () => {
       expect(resolveTagInput({ amenity: INJECTION })).toEqual({ error: 'invalid_chars' });
     });
 
-    it('rejects the bare-bracket value that silently returned zero results', () => {
-      expect(resolveTagInput({ amenity: 'cafe][name=Cafe Bee' })).toEqual({
-        error: 'invalid_chars',
-      });
-    });
-
-    it('rejects a backslash (escape-parsing vector)', () => {
+    it('rejects a backslash (escape-parsing vector) everywhere', () => {
       expect(resolveTagInput({ tag_key: 'amenity', tag_value: 'cafe\\bar' })).toEqual({
         error: 'invalid_chars',
       });
+      expect(resolveTagInput({ amenity: 'cafe\\bar' })).toEqual({ error: 'invalid_chars' });
+      expect(
+        resolveTagInput({
+          amenity: 'cafe',
+          filters: [{ key: 'name', value: 'cafe\\bar' }],
+        }),
+      ).toEqual({ error: 'invalid_chars' });
     });
 
-    it('rejects the remaining QL structurals ; ( )', () => {
-      for (const value of ['a;b', 'a(b', 'a)b']) {
-        expect(resolveTagInput({ tag_key: 'amenity', tag_value: value })).toEqual({
+    it.each(['"', '\\', '[', ']', ';', '(', ')'])(
+      'still rejects %j in tag keys (primary and filter)',
+      (character) => {
+        expect(resolveTagInput({ tag_key: `a${character}b`, tag_value: 'x' })).toEqual({
           error: 'invalid_chars',
         });
-      }
+        expect(
+          resolveTagInput({ amenity: 'cafe', filters: [{ key: `a${character}b`, value: 'x' }] }),
+        ).toEqual({ error: 'invalid_chars' });
+      },
+    );
+
+    it.each([
+      'HEYTEA (South Lake Union)',
+      'pizza;italian',
+      'test [1]',
+      'cafe][name=Cafe Bee',
+      'cafe;restaurant',
+      'Mo-Fr 09:00-17:00; Sa 10:00-14:00',
+    ])('accepts parentheses, brackets, and semicolons in exact values (#153): %j', (value) => {
+      expect(resolveTagInput({ tag_key: 'name', tag_value: value })).toEqual({
+        tagKey: 'name',
+        tagValue: value,
+      });
+      expect(
+        resolveTagInput({ tag_key: 'name', tag_value: value, tag_value_match: 'exact' }),
+      ).toEqual({
+        tagKey: 'name',
+        tagValue: value,
+      });
+      expect(resolveTagInput({ amenity: value })).toEqual({
+        tagKey: 'amenity',
+        tagValue: value,
+      });
+      expect(resolveTagInput({ amenity: 'cafe', filters: [{ key: 'name', value }] })).toEqual({
+        tagKey: 'amenity',
+        tagValue: 'cafe',
+        filters: [{ tagKey: 'name', tagValue: value }],
+      });
     });
   });
 
@@ -319,8 +353,8 @@ describe('list-item match mode (#83)', () => {
     ).toEqual({ error: 'blank' });
   });
 
-  it.each(['"', '\\', '[', ']', ';', '(', ')'])(
-    'rejects %j in a list-item value as invalid_chars, primary and filter alike',
+  it.each(['"', '\\', ';'])(
+    'rejects %j in a list-item value as invalid_chars, primary and filter alike (#153)',
     (character) => {
       expect(
         resolveTagInput({
@@ -338,11 +372,126 @@ describe('list-item match mode (#83)', () => {
     },
   );
 
+  it.each(['HEYTEA (South Lake Union)', 'test [1]', 'a(b)[c]'])(
+    'accepts parentheses and brackets in a list-item value (#153): %j',
+    (value) => {
+      expect(
+        resolveTagInput({ tag_key: 'name', tag_value: value, tag_value_match: 'list_item' }),
+      ).toEqual({ tagKey: 'name', tagValue: value, match: 'list_item' });
+      expect(
+        resolveTagInput({
+          amenity: 'cafe',
+          filters: [{ key: 'name', value, match: 'list_item' }],
+        }),
+      ).toEqual({
+        tagKey: 'amenity',
+        tagValue: 'cafe',
+        filters: [{ tagKey: 'name', tagValue: value, match: 'list_item' }],
+      });
+    },
+  );
+
   it('accepts the regex specials the metacharacter set lets through, unescaped', () => {
     expect(
-      resolveTagInput({ tag_key: 'k', tag_value: '.^$*+?{}|', tag_value_match: 'list_item' }),
-    ).toEqual({ tagKey: 'k', tagValue: '.^$*+?{}|', match: 'list_item' });
+      resolveTagInput({ tag_key: 'k', tag_value: '.^$*+?{}|()[]', tag_value_match: 'list_item' }),
+    ).toEqual({ tagKey: 'k', tagValue: '.^$*+?{}|()[]', match: 'list_item' });
   });
+});
+
+describe('wildcard * as key existence on primary feature keys (#152)', () => {
+  it.each([
+    { label: 'amenity shortcut', input: { amenity: '*' }, expected: { tagKey: 'amenity' } },
+    {
+      label: 'trimmed amenity shortcut',
+      input: { amenity: ' * ' },
+      expected: { tagKey: 'amenity' },
+    },
+    {
+      label: 'amenity shortcut with exact tag_value_match',
+      input: { amenity: '*', tag_value_match: 'exact' as const },
+      expected: { tagKey: 'amenity' },
+    },
+    {
+      label: 'primary tag_key=amenity',
+      input: { tag_key: 'amenity', tag_value: '*' },
+      expected: { tagKey: 'amenity' },
+    },
+    {
+      label: 'primary tag_key=shop with spaces',
+      input: { tag_key: ' shop ', tag_value: ' * ' },
+      expected: { tagKey: 'shop' },
+    },
+    {
+      label: 'primary tag_key=tourism with list_item dropped',
+      input: { tag_key: 'tourism', tag_value: '*', tag_value_match: 'list_item' as const },
+      expected: { tagKey: 'tourism' },
+    },
+    {
+      label: 'primary filter entry',
+      input: { amenity: 'cafe', filters: [{ key: 'shop', value: '*' }] },
+      expected: { tagKey: 'amenity', tagValue: 'cafe', filters: [{ tagKey: 'shop' }] },
+    },
+    {
+      label: 'primary filter entry with list_item dropped',
+      input: {
+        amenity: 'cafe',
+        filters: [{ key: 'leisure', value: ' * ', match: 'list_item' as const }],
+      },
+      expected: { tagKey: 'amenity', tagValue: 'cafe', filters: [{ tagKey: 'leisure' }] },
+    },
+    {
+      label: 'amenity=* combined with parenthesized name filter (#152 + #153)',
+      input: {
+        amenity: '*',
+        filters: [{ key: 'name', value: 'HEYTEA (South Lake Union)' }],
+      },
+      expected: {
+        tagKey: 'amenity',
+        filters: [{ tagKey: 'name', tagValue: 'HEYTEA (South Lake Union)' }],
+      },
+    },
+  ])('reads * as key existence for $label', ({ input, expected }) => {
+    expect(resolveTagInput(input)).toEqual(expected);
+  });
+
+  it('still rejects tag_value_match list_item beside amenity: "*"', () => {
+    expect(resolveTagInput({ amenity: '*', tag_value_match: 'list_item' })).toEqual({
+      error: 'list_item_without_value',
+    });
+  });
+
+  it('still rejects duplicate keys when primary is amenity: "*"', () => {
+    expect(resolveTagInput({ amenity: '*', filters: [{ key: 'amenity', value: 'cafe' }] })).toEqual(
+      { error: 'duplicate_key' },
+    );
+  });
+
+  it.each(['name', 'ref', 'operator', 'cuisine', 'Amenity'])(
+    'keeps * literal for non-primary or non-lowercase key %j in exact and list_item modes',
+    (key) => {
+      expect(resolveTagInput({ tag_key: key, tag_value: '*' })).toEqual({
+        tagKey: key,
+        tagValue: '*',
+      });
+      expect(
+        resolveTagInput({ tag_key: key, tag_value: '*', tag_value_match: 'list_item' }),
+      ).toEqual({
+        tagKey: key,
+        tagValue: '*',
+        match: 'list_item',
+      });
+      expect(
+        resolveTagInput({
+          amenity: 'cafe',
+          filters: [{ key, value: '*', match: 'list_item' }],
+        }),
+      ).toEqual({
+        tagKey: 'amenity',
+        tagValue: 'cafe',
+        filters: [{ tagKey: key, tagValue: '*', match: 'list_item' }],
+      });
+    },
+  );
 });
 
 describe('describeTagChain', () => {
@@ -372,6 +521,9 @@ describe('invalidTagMessage', () => {
     expect(invalidTagMessage('both')).toContain('Cannot combine');
     expect(invalidTagMessage('neither')).toContain('Provide either');
     expect(invalidTagMessage('invalid_chars')).toContain('metacharacters');
+    expect(invalidTagMessage('invalid_chars')).toContain('exact values');
+    expect(invalidTagMessage('invalid_chars')).toContain('list_item');
+    expect(invalidTagMessage('invalid_chars')).toContain('openstreetmap_query_raw');
     expect(invalidTagMessage('blank')).toContain('omit');
     expect(invalidTagMessage('duplicate_key')).toContain('unique');
   });

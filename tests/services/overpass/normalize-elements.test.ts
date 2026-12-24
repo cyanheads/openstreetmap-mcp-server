@@ -553,6 +553,9 @@ describe('OverpassService tag chain emission', () => {
     ['x{2}', String.raw`x\\{2}`],
     ['pizza|kebab', String.raw`pizza\\|kebab`],
     ['café 3.5', String.raw`café 3\\.5`],
+    ['HEYTEA (South Lake Union)', String.raw`HEYTEA \\(South Lake Union\\)`],
+    ['test [1]', String.raw`test \\[1\\]`],
+    ['a(b)[c]{2}', String.raw`a\\(b\\)\\[c\\]\\{2}`],
   ])('escapes the ERE specials in list-item value %j', (value, escaped) => {
     const ql = service.buildBboxQuery({
       tagKey: 'k',
@@ -569,17 +572,19 @@ describe('OverpassService tag chain emission', () => {
   });
 
   it('leaves an exact value carrying the same specials unescaped', () => {
-    const ql = service.buildBboxQuery({
-      tagKey: 'k',
-      tagValue: 'a.b*',
-      elementTypes: ['node'],
-      timeoutSeconds: 25,
-      south: 0,
-      west: 0,
-      north: 1,
-      east: 1,
-    });
-    expect(ql).toContain('  node["k"="a.b*"](0,0,1,1);');
+    for (const value of ['a.b*', 'HEYTEA (South Lake Union)', 'test [1]', 'pizza;italian']) {
+      const ql = service.buildBboxQuery({
+        tagKey: 'k',
+        tagValue: value,
+        elementTypes: ['node'],
+        timeoutSeconds: 25,
+        south: 0,
+        west: 0,
+        north: 1,
+        east: 1,
+      });
+      expect(ql).toContain(`  node["k"="${value}"](0,0,1,1);`);
+    }
   });
 });
 

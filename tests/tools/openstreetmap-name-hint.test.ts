@@ -14,6 +14,7 @@ import {
 } from '@/mcp-server/tools/definitions/openstreetmap-name-hint.js';
 import { resolveTagInput } from '@/mcp-server/tools/definitions/openstreetmap-tag-input.js';
 import type { OverpassBounds } from '@/services/overpass/types.js';
+import { APOSTROPHE_GROUP, DASH_SPACE_GROUP, DICKS_FOLDED } from '../helpers/name-hint.js';
 
 /** The tool input as `resolveTagInput` resolves it, which is what both tools pass in. */
 function resolved(input: Parameters<typeof resolveTagInput>[0]) {
@@ -28,6 +29,10 @@ const lead = (key: string) =>
 /** The hint with both routes: the search arguments line, then the raw query line. */
 const bothRoutes = (key: string, search: string, raw: string) =>
   `${lead(key)} Search by name with openstreetmap_search_places and these arguments, or match the value anywhere in ${key}, in any case, with openstreetmap_query_raw and this query:\n${search}\n${raw}`;
+
+/** The hint with both routes under a small `within` boundary, noting possible outside matches. */
+const bothRoutesWithin = (key: string, search: string, raw: string) =>
+  `${lead(key)} Search by name with openstreetmap_search_places and these arguments (its viewbox can include matches just outside the boundary), or match the value anywhere in ${key}, in any case, with openstreetmap_query_raw and this query:\n${search}\n${raw}`;
 
 /** The hint with the raw query alone, for a scope Nominatim's viewbox cannot carry. */
 const rawRoute = (key: string, raw: string) =>
@@ -49,8 +54,7 @@ function boxRoutes(south: number, west: number, north: number, east: number) {
 const DICKS: NameHintScope = { lat: 47.6205, lon: -122.3493, radiusMeters: 3000 };
 const DICKS_SEARCH =
   '{"query":"Dick\'s Drive-In","viewbox":{"west":-122.3894,"south":47.5935,"east":-122.3092,"north":47.6475},"bounded":true}';
-const DICKS_RAW =
-  '[out:json][timeout:25];nwr["name"~"Dick\'s Drive-In",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;';
+const DICKS_RAW = `[out:json][timeout:25];nwr["name"~"${DICKS_FOLDED}",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`;
 
 /**
  * Boundary bounds as `out bb` printed them (Overpass API 0.7.62.9, overpass.nextgis.com, data as
@@ -170,7 +174,7 @@ describe('nameSearchHint', () => {
         bothRoutes(
           key,
           DICKS_SEARCH,
-          `[out:json][timeout:25];nwr["${key}"~"Dick's Drive-In",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`,
+          `[out:json][timeout:25];nwr["${key}"~"${DICKS_FOLDED}",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`,
         ),
       );
     });
@@ -384,8 +388,9 @@ describe('nameSearchHint', () => {
    */
   describe('a within boundary', () => {
     const NAME = resolved({ tag_key: 'name', tag_value: "Dick's Drive-In" });
-    const SEATTLE_RAW =
-      '[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name"~"Dick\'s Drive-In",i](area.a);out center tags;';
+    const SEATTLE_RAW = `[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name"~"${DICKS_FOLDED}",i](area.a);out center tags;`;
+    const SEATTLE_SEARCH =
+      '{"query":"Dick\'s Drive-In","viewbox":{"west":-122.4597,"south":47.481,"east":-122.2244,"north":47.7342},"bounded":true}';
     const within = (bounds?: OverpassBounds): NameHintScope => ({
       areaRef: { kind: 'relation', osmId: '237385' },
       ...(bounds && { bounds }),
@@ -400,7 +405,7 @@ describe('nameSearchHint', () => {
       {
         kind: 'way' as const,
         osmId: '13800188',
-        raw: '[out:json][timeout:25];way(13800188);map_to_area->.a;nwr["name"~"Dick\'s Drive-In",i](area.a);out center tags;',
+        raw: `[out:json][timeout:25];way(13800188);map_to_area->.a;nwr["name"~"${DICKS_FOLDED}",i](area.a);out center tags;`,
       },
     ])(
       'prints the raw query alone, scoped to the $kind area, when no bounds were printed',
@@ -409,20 +414,23 @@ describe('nameSearchHint', () => {
       },
     );
 
-    it("prints Seattle's raw query byte for byte: its bounds cover 4 × 3 = 12 blocks", () => {
-      expect(nameSearchHint(NAME, within(AREA_BOUNDS.seattle))).toBe(rawRoute('name', SEATTLE_RAW));
+    it("prints both routes for Seattle's 4 × 3 = 12 blocks with rounded bounds (#154)", () => {
+      expect(nameSearchHint(NAME, within(AREA_BOUNDS.seattle))).toBe(
+        bothRoutesWithin('name', SEATTLE_SEARCH, SEATTLE_RAW),
+      );
     });
 
-    it('prints the raw query for a way whose bounds cover few blocks', () => {
+    it('prints both routes for a small way whose bounds round to a non-degenerate viewbox (#154)', () => {
       expect(
         nameSearchHint(NAME, {
           areaRef: { kind: 'way', osmId: '13800188' },
           bounds: { minlat: 47.6266, minlon: -122.3172, maxlat: 47.6337, maxlon: -122.3122 },
         }),
       ).toBe(
-        rawRoute(
+        bothRoutesWithin(
           'name',
-          '[out:json][timeout:25];way(13800188);map_to_area->.a;nwr["name"~"Dick\'s Drive-In",i](area.a);out center tags;',
+          '{"query":"Dick\'s Drive-In","viewbox":{"west":-122.3172,"south":47.6266,"east":-122.3122,"north":47.6337},"bounded":true}',
+          `[out:json][timeout:25];way(13800188);map_to_area->.a;nwr["name"~"${DICKS_FOLDED}",i](area.a);out center tags;`,
         ),
       );
     });
@@ -441,9 +449,13 @@ describe('nameSearchHint', () => {
       );
     });
 
-    it('prints the raw query for bounds covering 12 blocks and the search arguments for 13', () => {
+    it('prints both routes for bounds covering 12 blocks and search arguments alone for 13', () => {
       expect(nameSearchHint(NAME, within(AREA_BOUNDS.twelveRows))).toBe(
-        rawRoute('name', SEATTLE_RAW),
+        bothRoutesWithin(
+          'name',
+          '{"query":"Dick\'s Drive-In","viewbox":{"west":20,"south":10,"east":20.0101,"north":11.2001},"bounded":true}',
+          SEATTLE_RAW,
+        ),
       );
       expect(nameSearchHint(NAME, within(AREA_BOUNDS.thirteenRows))).toBe(
         searchRoute(
@@ -453,11 +465,31 @@ describe('nameSearchHint', () => {
       );
     });
 
+    it.each([
+      {
+        label: 'a single-point box on the 4-decimal grid',
+        bounds: { minlat: 47.6, minlon: -122.3, maxlat: 47.6, maxlon: -122.3 },
+      },
+      {
+        label: 'a zero-width meridian box on the 4-decimal grid',
+        bounds: { minlat: 47.6, minlon: -122.3, maxlat: 47.65, maxlon: -122.3 },
+      },
+      {
+        label: 'a zero-height parallel box on the 4-decimal grid',
+        bounds: { minlat: 47.6, minlon: -122.35, maxlat: 47.6, maxlon: -122.3 },
+      },
+    ])(
+      'prints the raw query alone for degenerate small-boundary bounds ($label) (#154)',
+      ({ bounds }) => {
+        expect(nameSearchHint(NAME, within(bounds))).toBe(rawRoute('name', SEATTLE_RAW));
+      },
+    );
+
     it("returns nothing for crossing bounds over 12 blocks: Taveuni's 20, which a viewbox cannot carry", () => {
       expect(nameSearchHint(NAME, within(AREA_BOUNDS.taveuni))).toBeUndefined();
     });
 
-    it('prints the raw query for crossing bounds of 12 blocks or fewer', () => {
+    it('prints the raw query alone for crossing bounds of 12 blocks or fewer', () => {
       expect(
         nameSearchHint(
           NAME,
@@ -466,12 +498,13 @@ describe('nameSearchHint', () => {
       ).toBe(rawRoute('name', SEATTLE_RAW));
     });
 
-    it('carries a name:* key and its escaped value into either route', () => {
+    it('carries a name:* key and its escaped/folded value into either route', () => {
       const tag = resolved({ tag_key: 'name:en', tag_value: "St. Mark's" });
       expect(nameSearchHint(tag, within(AREA_BOUNDS.seattle))).toBe(
-        rawRoute(
+        bothRoutesWithin(
           'name:en',
-          '[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name:en"~"St\\\\. Mark\'s",i](area.a);out center tags;',
+          '{"query":"St. Mark\'s","viewbox":{"west":-122.4597,"south":47.481,"east":-122.2244,"north":47.7342},"bounded":true}',
+          `[out:json][timeout:25];rel(237385);map_to_area->.a;nwr["name:en"~"St\\\\.${DASH_SPACE_GROUP}Mark${APOSTROPHE_GROUP}s",i](area.a);out center tags;`,
         ),
       );
       expect(nameSearchHint(tag, within(AREA_BOUNDS.washington))).toBe(
@@ -486,22 +519,129 @@ describe('nameSearchHint', () => {
   /**
    * The raw route escapes the value's POSIX ERE specials with the list-item match's own
    * definition (tabled at the service seam, normalize-elements.test.ts), each as `\\` plus the
-   * character; the search route carries the value as sent.
+   * character, and folds apostrophe, dash/space, and accented-letter variants (#154); the search
+   * route carries the value as sent.
    */
-  describe('ERE specials in the value', () => {
+  describe('ERE specials and variant folding in the value (#153, #154)', () => {
+    const box = { south: 47.58, west: -122.36, north: 47.63, east: -122.29 };
+
     it.each([
-      { value: "St. Mark's", escaped: "St\\\\. Mark's" },
+      { value: "St. Mark's", expected: `St\\\\.${DASH_SPACE_GROUP}Mark${APOSTROPHE_GROUP}s` },
       {
-        value: 'a.b^c$d*e+f?g{2}h|i',
-        escaped: 'a\\\\.b\\\\^c\\\\$d\\\\*e\\\\+f\\\\?g\\\\{2}h\\\\|i',
+        value: 'a.b^c$d*e+f?g{2}h|i(j)[k]',
+        expected: 'a\\\\.b\\\\^c\\\\$d\\\\*e\\\\+f\\\\?g\\\\{2}h\\\\|i\\\\(j\\\\)\\\\[k\\\\]',
       },
-    ])('escapes $value in the raw route only', ({ value, escaped }) => {
-      const box = { south: 47.58, west: -122.36, north: 47.63, east: -122.29 };
+      {
+        value: 'HEYTEA (South Lake Union)',
+        expected: `HEYTEA${DASH_SPACE_GROUP}\\\\(South${DASH_SPACE_GROUP}Lake${DASH_SPACE_GROUP}Union\\\\)`,
+      },
+      {
+        value: 'Café (Main) [1]',
+        expected: `Caf(é|e)${DASH_SPACE_GROUP}\\\\(Main\\\\)${DASH_SPACE_GROUP}\\\\[1\\\\]`,
+      },
+    ])(
+      'escapes ERE specials and folds variants for $value in the raw route only',
+      ({ value, expected }) => {
+        expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
+          bothRoutes(
+            'name',
+            `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
+            `[out:json][timeout:25];nwr["name"~"${expected}",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+          ),
+        );
+      },
+    );
+
+    it.each([
+      { label: 'U+0027 ASCII apostrophe', ch: "'" },
+      { label: 'U+2018 left single quote', ch: '\u2018' },
+      { label: 'U+2019 right single quote', ch: '\u2019' },
+      { label: 'U+02BC modifier letter apostrophe', ch: '\u02BC' },
+      { label: 'U+0060 grave accent', ch: '`' },
+      { label: 'U+00B4 acute accent', ch: '\u00B4' },
+    ])(
+      'folds $label to the 6-member apostrophe class while keeping search_places literal',
+      ({ ch }) => {
+        const value = `Dick${ch}s`;
+        expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
+          bothRoutes(
+            'name',
+            `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
+            `[out:json][timeout:25];nwr["name"~"Dick${APOSTROPHE_GROUP}s",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+          ),
+        );
+      },
+    );
+
+    it.each([
+      { label: 'U+0020 space', ch: ' ' },
+      { label: 'U+00A0 NBSP', ch: '\u00A0' },
+      { label: 'U+202F narrow NBSP', ch: '\u202F' },
+      { label: 'U+002D hyphen-minus', ch: '-' },
+      { label: 'U+2010 hyphen', ch: '\u2010' },
+      { label: 'U+2011 non-breaking hyphen', ch: '\u2011' },
+      { label: 'U+2012 figure dash', ch: '\u2012' },
+      { label: 'U+2013 en dash', ch: '\u2013' },
+      { label: 'U+2014 em dash', ch: '\u2014' },
+      { label: 'U+2015 horizontal bar', ch: '\u2015' },
+      { label: 'U+2212 minus sign', ch: '\u2212' },
+    ])(
+      'folds $label to the 11-member dash/space class while keeping search_places literal',
+      ({ ch }) => {
+        const value = `Drive${ch}In`;
+        expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
+          bothRoutes(
+            'name',
+            `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
+            `[out:json][timeout:25];nwr["name"~"Drive${DASH_SPACE_GROUP}In",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+          ),
+        );
+      },
+    );
+
+    it.each([
+      { label: 'NFC é', value: 'Café', expected: 'Caf(é|e)' },
+      { label: 'NFD e + U+0301', value: 'Cafe\u0301', expected: 'Caf(é|e)' },
+      { label: 'uppercase É', value: 'CAFÉ', expected: 'CAF(É|E)' },
+      { label: 'multi-diacritic NFC ộ', value: 'Hộ', expected: 'H(ộ|o)' },
+      {
+        label: 'multi-diacritic NFD o + U+0302 + U+0323',
+        value: 'Ho\u0302\u0323',
+        expected: 'H(ộ|o)',
+      },
+      {
+        label: 'uncomposed letter + combining acute q + U+0301',
+        value: 'q\u0301',
+        expected: '(q\u0301|q)',
+      },
+      {
+        label: 'other scripts with U+0300–U+036F (ñ ü å ά й)',
+        value: 'ñüåάй',
+        expected: '(ñ|n)(ü|u)(å|a)(ά|α)(й|и)',
+      },
+    ])('folds accented letter cluster ($label) to (<cluster>|<base>)', ({ value, expected }) => {
       expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
         bothRoutes(
           'name',
           `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
-          `[out:json][timeout:25];nwr["name"~"${escaped}",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+          `[out:json][timeout:25];nwr["name"~"${expected}",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+        ),
+      );
+    });
+
+    it.each([
+      { label: 'math symbol ≠ (U+2260)', value: 'A≠B' },
+      { label: 'Korean Hangul 한', value: '한글' },
+      { label: 'Japanese Hiragana dakuten が', value: 'がっこう' },
+      { label: 'Nordic/German non-decomposing letters ø ß', value: 'Søß' },
+      { label: 'standalone combining mark U+0301', value: '\u0301x' },
+      { label: 'digit followed by combining mark', value: '1\u0301' },
+    ])('emits no bogus or empty alternation for $label', ({ value }) => {
+      expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
+        bothRoutes(
+          'name',
+          `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
+          `[out:json][timeout:25];nwr["name"~"${value}",i](47.58,-122.36,47.63,-122.29);out center tags;`,
         ),
       );
     });
@@ -554,6 +694,24 @@ describe('nameSearchHint cost', () => {
     {
       shape: 'a run of ERE specials',
       make: (n: number) => ({ tagKey: 'name', tagValue: '.^$*+?{|'.repeat(n / 8) }),
+      maxChars: 80_000,
+    },
+    {
+      shape: 'repeated apostrophes (#154)',
+      make: (n: number) => ({ tagKey: 'name', tagValue: "'‘’ʼ`´''".repeat(n / 8) }),
+      maxChars: 80_000,
+    },
+    {
+      shape: 'repeated dashes and spaces (#154)',
+      make: (n: number) => ({
+        tagKey: 'name',
+        tagValue: ' -\u00A0\u202F\u2013\u2014\u2212-'.repeat(n / 8),
+      }),
+      maxChars: 80_000,
+    },
+    {
+      shape: 'repeated accented letters (#154)',
+      make: (n: number) => ({ tagKey: 'name', tagValue: 'éÉộñüåάй'.repeat(n / 8) }),
       maxChars: 80_000,
     },
     {

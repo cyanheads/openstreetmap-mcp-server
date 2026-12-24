@@ -1,68 +1,48 @@
 /**
- * @fileoverview The one retry hint a resolved tag chain adds to `notice` on
+ * @fileoverview Retry hints a resolved tag chain adds to `notice` on
  * openstreetmap_query_nearby and openstreetmap_query_bbox: the conventional spelling when a
- * primary feature key or its value was sent capitalized or spaced (#124), or the key a stray
- * `amenity=<v>` belongs under (#84).
+ * primary feature key or its value was sent capitalized or spaced (#124), the key a stray
+ * `amenity=<v>` belongs under (#84), and an empty-result explanation when a primary feature
+ * key carries a joined value containing `,`, `|`, or `;` (#152).
  * @module mcp-server/tools/definitions/openstreetmap-tag-hint
  */
 
+import { qlRegexLiteral } from '@/services/overpass/overpass-ql.js';
 import type { OverpassTagFilter } from '@/services/overpass/types.js';
 import { amenityStrayHint } from './openstreetmap-amenity-strays.js';
-import { describeTagChain, type ResolvedTag } from './openstreetmap-tag-input.js';
+import {
+  describeTagChain,
+  PRIMARY_FEATURE_KEYS,
+  type ResolvedTag,
+} from './openstreetmap-tag-input.js';
 
-/**
- * The primary features of the OSM wiki's Map features page. Values under these keys are
- * lowercase with underscores — across the 999 most-used `amenity` and `shop` values on taginfo,
- * under 0.01% of uses carry an uppercase letter or a space — and Overpass matches tags exactly,
- * so `amenity=Hospital` matches nothing in a city full of `amenity=hospital`. An allowlist:
- * free-text keys (`name`, `brand`, `operator`, `ref`, `addr:*`) are case-sensitive, and
- * lowercasing `brand=Starbucks` turns its matches into none, so any key not known to follow
- * the convention draws no hint.
- */
-export const PRIMARY_FEATURE_KEYS: ReadonlySet<string> = new Set([
-  'aerialway',
-  'aeroway',
-  'amenity',
-  'barrier',
-  'boundary',
-  'building',
-  'craft',
-  'emergency',
-  'geological',
-  'healthcare',
-  'highway',
-  'historic',
-  'landuse',
-  'leisure',
-  'man_made',
-  'military',
-  'natural',
-  'office',
-  'place',
-  'power',
-  'public_transport',
-  'railway',
-  'route',
-  'shop',
-  'telecom',
-  'tourism',
-  'water',
-  'waterway',
-]);
+export { PRIMARY_FEATURE_KEYS };
+
+/** Delimiters callers commonly use when trying to combine multiple primary tag values (#152). */
+const JOINED_VALUE_PATTERN = /[,|;]/;
+
+/** Line breaks guard the inline regex example so it stays on a single prose line. */
+const LINE_BREAK = /[\r\n]/;
 
 /** Lowercase with each whitespace run as `_`; hyphens and other punctuation stay. */
 function conventional(text: string): string {
   return text.toLowerCase().replace(/\s+/g, '_');
 }
 
-/** The entry as OSM spells it when its key is a primary feature key, else as sent. */
+/**
+ * The entry as OSM spells it when its key is a primary feature key, else as sent.
+ * Joined values carrying `,`, `|`, or `;` keep their value untouched so `amenity: "cafe, restaurant"`
+ * does not draw a contradictory `amenity=cafe,_restaurant` spelling hint (#152).
+ */
 function conventionalEntry(tag: OverpassTagFilter): OverpassTagFilter {
   const tagKey = conventional(tag.tagKey);
   if (!PRIMARY_FEATURE_KEYS.has(tagKey)) return tag;
   return {
     ...tag,
     tagKey,
-    ...(tag.tagValue !== undefined ? { tagValue: conventional(tag.tagValue) } : {}),
+    ...(tag.tagValue !== undefined && !JOINED_VALUE_PATTERN.test(tag.tagValue)
+      ? { tagValue: conventional(tag.tagValue) }
+      : {}),
   };
 }
 
@@ -88,4 +68,73 @@ export function tagRetryHint(resolved: ResolvedTag): string | undefined {
     amenityStrayHint(spelledPrimary, primary) ??
     `OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with ${chain}.`
   );
+}
+
+/**
+ * Builds a single-line Overpass QL regex filter example for a joined primary-key value,
+ * falling back to the canonical `["amenity"~"^(cafe|restaurant)$"]` example when the value
+ * spans lines or yields fewer than two non-empty items.
+ */
+function joinedRegexExample(tag: OverpassTagFilter & { tagValue: string }): string {
+  if (LINE_BREAK.test(tag.tagValue)) return '["amenity"~"^(cafe|restaurant)$"]';
+  const parts = tag.tagValue
+    .split(JOINED_VALUE_PATTERN)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.length < 2) return '["amenity"~"^(cafe|restaurant)$"]';
+  const key = conventional(tag.tagKey);
+  const alternatives = parts.map((part) => qlRegexLiteral(conventional(part))).join('|');
+  return `["${key}"~"^(${alternatives})$"]`;
+}
+
+/**
+ * Empty-result hint when a primary feature key's value (primary or `filters[]`) carries `,`, `|`,
+ * or `;` (#152): explains that it was matched as one literal string and recommends one call per
+ * value or `openstreetmap_query_raw` with a regex filter. When `;` appears, also names `list_item`
+ * matching (`tag_key: "amenity"` + `tag_value_match: "list_item"` when the caller used the
+ * `amenity` shortcut, `tag_value_match: "list_item"` on `tag_key`, or `match: "list_item"` on
+ * `filters[]`). Call only on confirmed-empty results.
+ */
+export function joinedValueHint(
+  resolved: ResolvedTag,
+  usedAmenityShortcut = false,
+): string | undefined {
+  const { filters, ...primary } = resolved;
+  const joined = [primary, ...(filters ?? [])]
+    .map((tag, index) => ({ tag, isPrimary: index === 0 }))
+    .filter(
+      (entry): entry is { tag: OverpassTagFilter & { tagValue: string }; isPrimary: boolean } =>
+        entry.tag.tagValue !== undefined &&
+        PRIMARY_FEATURE_KEYS.has(conventional(entry.tag.tagKey)) &&
+        JOINED_VALUE_PATTERN.test(entry.tag.tagValue),
+    );
+  const first = joined[0];
+  if (!first) return;
+
+  const labels = joined.map(({ tag }) => describeTagChain(tag)).join(', ');
+  const subject =
+    joined.length === 1
+      ? `${labels} was matched as one literal string.`
+      : `${labels} were each matched as one literal string.`;
+  const example = joinedRegexExample(first.tag);
+  const multi = `To match multiple values, send one call per value or use openstreetmap_query_raw with a regex filter such as ${example}.`;
+
+  const semiPrimary = joined.some((entry) => entry.isPrimary && entry.tag.tagValue.includes(';'));
+  const semiFilter = joined.some((entry) => !entry.isPrimary && entry.tag.tagValue.includes(';'));
+  const listParts: string[] = [];
+  if (semiPrimary) {
+    listParts.push(
+      usedAmenityShortcut
+        ? 'pass one value as tag_value with tag_key "amenity" and tag_value_match "list_item"'
+        : 'pass one value with tag_value_match "list_item"',
+    );
+  }
+  if (semiFilter) {
+    listParts.push('pass one value with match "list_item" on that filter');
+  }
+  const semi =
+    listParts.length > 0
+      ? ` To match one item inside a semicolon-delimited tag, ${listParts.join(' or ')}.`
+      : '';
+  return `${subject} ${multi}${semi}`;
 }

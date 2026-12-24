@@ -62,18 +62,72 @@ export type TagInputError =
 export type TagMatchMode = 'exact' | 'list_item';
 
 /**
- * Overpass QL structural metacharacters rejected in convenience-tool tag inputs.
+ * The primary features of the OSM wiki's Map features page. Defined here and re-exported by
+ * `openstreetmap-tag-hint.ts` so both tag resolution (#152) and retry hints (#124) share one
+ * allowlist without a circular import.
  *
- * The convenience tools interpolate the resolved key/value into `["key"="value"]`.
- * `"` and `\` are the real injection vectors — a literal `"` closes the quoted string and
- * lets a crafted value inject a second filter, and `\` drives escape parsing. The remaining
- * structurals `[` `]` `;` `(` `)` are inert inside the quoted template, but a bare `][`
- * silently degrades the intended filter into a zero-result literal match, so rejecting the
- * whole structural set keeps these tools predictable. Legitimate OSM tag characters —
- * letters, digits, spaces, `:` `_` `-` `.` `/`, and unicode — all pass; openstreetmap_query_raw
- * is the escape hatch for arbitrary Overpass QL.
+ * Values under these keys are lowercase with underscores — across the 999 most-used `amenity`
+ * and `shop` values on taginfo, under 0.01% of uses carry an uppercase letter or a space — and
+ * `*` is how OSM writes key existence for them. Free-text keys (`name`, `brand`, `operator`,
+ * `ref`, `addr:*`) are case-sensitive and can legitimately carry a literal `*`, so any key
+ * outside this set keeps `*` literal and draws no spelling or joined-value hint.
  */
-const TAG_METACHAR_PATTERN = /["\\[\];()]/;
+export const PRIMARY_FEATURE_KEYS: ReadonlySet<string> = new Set([
+  'aerialway',
+  'aeroway',
+  'amenity',
+  'barrier',
+  'boundary',
+  'building',
+  'craft',
+  'emergency',
+  'geological',
+  'healthcare',
+  'highway',
+  'historic',
+  'landuse',
+  'leisure',
+  'man_made',
+  'military',
+  'natural',
+  'office',
+  'place',
+  'power',
+  'public_transport',
+  'railway',
+  'route',
+  'shop',
+  'telecom',
+  'tourism',
+  'water',
+  'waterway',
+]);
+
+/**
+ * Overpass QL structural metacharacters rejected in convenience-tool tag keys.
+ *
+ * The convenience tools interpolate the resolved key into `["key"]`, `["key"="value"]`, or
+ * `["key"~"..."]`. `"` and `\` can break out of or alter escapes inside the quoted string;
+ * `[` `]` `;` `(` `)` are kept disallowed on keys so malformed key syntax fails fast rather
+ * than degrading into a zero-result match.
+ */
+const TAG_KEY_METACHAR_PATTERN = /["\\[\];()]/;
+
+/**
+ * Characters rejected in exact tag values (`amenity`, `tag_value`, `filters[].value` without
+ * `list_item`). Inside a quoted Overpass QL equality string (`["key"="value"]`), only `"` and
+ * `\` can break out of the string or alter escape parsing; `( ) [ ] ;` are inert and occur in
+ * real OSM values such as `name="HEYTEA (South Lake Union)"`, `cuisine="pizza;italian"`, and
+ * multi-part `opening_hours` (#153).
+ */
+const EXACT_VALUE_METACHAR_PATTERN = /["\\]/;
+
+/**
+ * Characters rejected in `list_item` tag values: `"` and `\` (quoted QL string delimiters) plus
+ * `;` (the semicolon list separator being split on). `( ) [ ]` are accepted and escaped as
+ * literals by `qlRegexLiteral` before reaching Overpass's POSIX ERE engine (#153).
+ */
+const LIST_ITEM_VALUE_METACHAR_PATTERN = /["\\;]/;
 
 /**
  * Validate the mutually-exclusive amenity / tag_key modes and their additional filters.
@@ -81,12 +135,17 @@ const TAG_METACHAR_PATTERN = /["\\[\];()]/;
  * are rejected across the whole chain, including the primary tag.
  * Values are trimmed on resolution, not just for the presence check: Overpass matches tag values
  * exactly, so a padded value interpolated into `["key"="value"]` matches nothing while looking
- * like a geographic miss. Trimming runs before the metacharacter check, so a value that is only
- * whitespace around a metacharacter is still rejected.
- * The metacharacter check runs on the RESOLVED key/value, so it covers the amenity shortcut
- * (which funnels into tagValue here) as well as explicit tag_key/tag_value, in both match
- * modes — a list-item value is escaped for the regex later, but only after this check has
- * ruled out every character that could close the quoted string.
+ * like a geographic miss. Trimming runs before `*` normalization and metacharacter checks, so
+ * `" * "` reads as `*` and whitespace around a metacharacter is still rejected.
+ *
+ * After trimming, `*` on `amenity` or on `tag_value` / `filters[].value` under an exact
+ * lowercase key in {@link PRIMARY_FEATURE_KEYS} resolves to key existence (`tagValue` omitted)
+ * and drops `list_item` on that entry (#152); `tag_value_match: "list_item"` beside the
+ * `amenity` shortcut stays rejected before value inspection. Non-primary keys keep `*` literal.
+ *
+ * Per-context metacharacter checks (#153) run on the resolved key/value: keys disallow
+ * `" \ [ ] ; ( )`, exact values disallow `"` and `\`, and `list_item` values disallow `"`,
+ * `\`, and `;` (with `( ) [ ]` escaped later for the regex).
  *
  * A `list_item` mode lands on the resolved filter; `exact` is dropped, so an explicit exact
  * resolves to exactly what a legacy call did. A list-item match with no value — on key
@@ -114,15 +173,9 @@ export function resolveTagInput(input: {
 
   const tagKey = hasAmenity ? 'amenity' : (input.tag_key ?? '').trim();
   const tagValue = (hasAmenity ? input.amenity : input.tag_value)?.trim();
-  const primary = withMatch(
-    { tagKey, ...(tagValue !== undefined ? { tagValue } : {}) },
-    hasAmenity ? undefined : input.tag_value_match,
-  );
+  const primary = resolveEntry(tagKey, tagValue, hasAmenity ? undefined : input.tag_value_match);
   const filters = (input.filters ?? []).map(({ key, value, match }) =>
-    withMatch(
-      { tagKey: key.trim(), ...(value !== undefined ? { tagValue: value.trim() } : {}) },
-      match,
-    ),
+    resolveEntry(key.trim(), value?.trim(), match),
   );
 
   const keys = new Set<string>();
@@ -131,9 +184,11 @@ export function resolveTagInput(input: {
     if (tag.match === 'list_item' && tag.tagValue === undefined) {
       return { error: 'list_item_without_value' };
     }
+    const valuePattern =
+      tag.match === 'list_item' ? LIST_ITEM_VALUE_METACHAR_PATTERN : EXACT_VALUE_METACHAR_PATTERN;
     if (
-      TAG_METACHAR_PATTERN.test(tag.tagKey) ||
-      (tag.tagValue !== undefined && TAG_METACHAR_PATTERN.test(tag.tagValue))
+      TAG_KEY_METACHAR_PATTERN.test(tag.tagKey) ||
+      (tag.tagValue !== undefined && valuePattern.test(tag.tagValue))
     ) {
       return { error: 'invalid_chars' };
     }
@@ -144,9 +199,24 @@ export function resolveTagInput(input: {
   return { ...primary, ...(filters.length ? { filters } : {}) };
 }
 
-/** Adds the mode to a resolved filter when it is `list_item`; `exact` stays implicit. */
-function withMatch(tag: OverpassTagFilter, match: TagMatchMode | undefined): OverpassTagFilter {
-  return match === 'list_item' ? { ...tag, match } : tag;
+/**
+ * Resolves one trimmed tag entry: `*` under an exact lowercase primary feature key becomes key
+ * existence (dropping `list_item`), while every other entry keeps its value and `list_item` mode
+ * (`exact` stays implicit).
+ */
+function resolveEntry(
+  tagKey: string,
+  tagValue: string | undefined,
+  match: TagMatchMode | undefined,
+): OverpassTagFilter {
+  if (tagValue === '*' && PRIMARY_FEATURE_KEYS.has(tagKey)) {
+    return { tagKey };
+  }
+  return {
+    tagKey,
+    ...(tagValue !== undefined ? { tagValue } : {}),
+    ...(match === 'list_item' ? { match } : {}),
+  };
 }
 
 /**
@@ -174,7 +244,7 @@ export function invalidTagMessage(error: TagInputError): string {
     case 'duplicate_key':
       return 'Each tag key must be unique across the primary tag and filters after trimming.';
     case 'invalid_chars':
-      return 'Tag key or value contains disallowed Overpass QL metacharacters (" \\ [ ] ; ( )).';
+      return 'Tag key or value contains disallowed Overpass QL metacharacters: keys disallow " \\ [ ] ; ( ); exact values disallow " and \\; list_item values disallow ", \\, and ;. Use openstreetmap_query_raw for arbitrary Overpass QL.';
     case 'list_item_without_value':
       return 'A list_item match needs a value to match: pair it with tag_value or a filter value. The amenity shortcut takes no match mode; use tag_key "amenity" with tag_value instead.';
   }

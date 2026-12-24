@@ -24,6 +24,7 @@ import type {
 } from '@/services/overpass/types.js';
 import { pacerShed, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedCodeSpans, quotedNotice } from '../helpers/markdown.js';
+import { DASH_SPACE_GROUP, DICKS_FOLDED } from '../helpers/name-hint.js';
 
 // --- service mock --------------------------------------------------------
 
@@ -118,6 +119,10 @@ const CENTER_RANKED =
 /** The notice a result answered without the containment arm carries (#113). */
 const CONTAINMENT_UNCHECKED =
   'Areas containing the point were not checked because the Overpass endpoint could not run the area lookup; an area around the point is listed only where its outline lies within radius_meters.';
+
+/** The caveat a confirmed-empty nearby result carries when relations were searched (#150). */
+const RELATION_AREA_CAVEAT =
+  'A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.';
 
 /** The `content[]` text a client reads. */
 const textOf = (content: unknown) =>
@@ -523,8 +528,7 @@ describe('openstreetmapQueryNearby', () => {
           after: 'the empty-result notice',
           input: { tag_key: 'highway' },
           pois: [],
-          before:
-            'No highway features found within 1000m. Try a larger radius_meters, a different tag, or verify the coordinates.',
+          before: `No highway features found within 1000m. Try a larger radius_meters, a different tag, or verify the coordinates. ${RELATION_AREA_CAVEAT}`,
         },
       ])('follows $after', async ({ input, pois, before }) => {
         mockNormalizeElements.mockReturnValue(pois);
@@ -659,8 +663,7 @@ describe('openstreetmapQueryNearby', () => {
         radius_meters: 500,
         amenity: 'fast food',
       });
-      const notice =
-        'No amenity=fast food features found within 500m. OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with amenity=fast_food.';
+      const notice = `No amenity=fast food features found within 500m. OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with amenity=fast_food. ${RELATION_AREA_CAVEAT}`;
       expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
       expect(textOf(result.content)).toContain(`> ${notice}`);
       expect(textOf(result.content)).not.toContain('Try a larger radius_meters');
@@ -717,20 +720,20 @@ describe('openstreetmapQueryNearby', () => {
         amenity: 'cafe',
         filters,
       });
-      const notice =
-        'No amenity=cafe, brand=Starbucks features found within 800m. Try a larger radius_meters, a different tag, or verify the coordinates.';
+      const notice = `No amenity=cafe, brand=Starbucks features found within 800m. Try a larger radius_meters, a different tag, or verify the coordinates. ${RELATION_AREA_CAVEAT}`;
       expect(empty.structuredContent).toMatchObject({ notice });
       expect(textOf(empty.content)).toContain(`> ${notice}`);
     });
   });
 
   /**
-   * #136: an exact name that matched nothing gets a name search to run, each route a line of its
-   * own that `content[]` prints as one code span. Which entries draw it, the box arithmetic, and
-   * the escaping are `nameSearchHint`'s table (openstreetmap-name-hint.test.ts); these prove the
-   * wiring, one case per branch.
+   * #136, #154: an exact name that matched nothing gets a name search to run, each route a line of
+   * its own that `content[]` prints as one code span (double-backticked when the apostrophe class
+   * carries U+0060 `` ` ``). Which entries draw it, the box arithmetic, and the folding/escaping
+   * are `nameSearchHint`'s table (openstreetmap-name-hint.test.ts); these prove the wiring, one
+   * case per branch.
    */
-  describe('exact-name hint (#136)', () => {
+  describe('exact-name hint (#136, #154)', () => {
     const DICKS = {
       lat: 47.6205,
       lon: -122.3493,
@@ -740,8 +743,7 @@ describe('openstreetmapQueryNearby', () => {
     };
     const SEARCH =
       '{"query":"Dick\'s Drive-In","viewbox":{"west":-122.3894,"south":47.5935,"east":-122.3092,"north":47.6475},"bounded":true}';
-    const RAW =
-      '[out:json][timeout:25];nwr["name"~"Dick\'s Drive-In",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;';
+    const RAW = `[out:json][timeout:25];nwr["name"~"${DICKS_FOLDED}",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`;
     const HINT = `Exact equality on name compares the whole value, case-sensitively. Search by name with openstreetmap_search_places and these arguments, or match the value anywhere in name, in any case, with openstreetmap_query_raw and this query:\n${SEARCH}\n${RAW}`;
 
     /** Both surfaces carry `notice`, and each route reads back from `content[]` as one code span. */
@@ -751,14 +753,17 @@ describe('openstreetmapQueryNearby', () => {
       expect(quotedNotice(text)).toBe(notice);
       expect(quotedCodeSpans(text)).toEqual([SEARCH, RAW]);
       expect(text).toContain(`\`${SEARCH}\``);
-      expect(text).toContain(`\`${RAW}\``);
+      expect(text).toContain(`\`\`${RAW}\`\``);
     }
 
-    it("replaces the generic advice on the issue's call with both routes", async () => {
+    it("replaces the generic advice on the issue's call with both routes and places the relation-area caveat on a new line", async () => {
       mockNormalizeElements.mockReturnValue([]);
       const result = await runToolContract(openstreetmapQueryNearby, DICKS);
       expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0 });
-      expectNotice(result, `No name=Dick's Drive-In features found within 3000m. ${HINT}`);
+      expectNotice(
+        result,
+        `No name=Dick's Drive-In features found within 3000m. ${HINT}\n${RELATION_AREA_CAVEAT}`,
+      );
       expect(textOf(result.content)).not.toContain('Try a larger radius_meters');
     });
 
@@ -773,7 +778,7 @@ describe('openstreetmapQueryNearby', () => {
       });
       expectNotice(
         result,
-        `No amenity=Fast Food, name=Dick's Drive-In features found within 3000m. OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with amenity=fast_food, name=Dick's Drive-In. ${HINT}`,
+        `No amenity=Fast Food, name=Dick's Drive-In features found within 3000m. OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with amenity=fast_food, name=Dick's Drive-In. ${HINT}\n${RELATION_AREA_CAVEAT}`,
       );
     });
 
@@ -836,17 +841,154 @@ describe('openstreetmapQueryNearby', () => {
     ])('keeps the generic advice for $filter that matched nothing', async ({ input, tag }) => {
       mockNormalizeElements.mockReturnValue([]);
       const result = await runToolContract(openstreetmapQueryNearby, input);
-      const notice = `No ${tag} features found within 3000m. Try a larger radius_meters, a different tag, or verify the coordinates.`;
+      const notice = `No ${tag} features found within 3000m. Try a larger radius_meters, a different tag, or verify the coordinates. ${RELATION_AREA_CAVEAT}`;
       expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
       const text = textOf(result.content);
       expect(quotedNotice(text)).toBe(notice);
       expect(quotedCodeSpans(text)).toEqual([]);
     });
 
+    it('escapes parentheses and brackets while folding spaces in printed name-search raw queries (#153, #154)', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        lat: DICKS.lat,
+        lon: DICKS.lon,
+        radius_meters: 3000,
+        tag_key: 'name',
+        tag_value: 'HEYTEA (South Lake Union) [1]',
+      });
+      const expectedRaw = `[out:json][timeout:25];nwr["name"~"HEYTEA${DASH_SPACE_GROUP}\\\\(South${DASH_SPACE_GROUP}Lake${DASH_SPACE_GROUP}Union\\\\)${DASH_SPACE_GROUP}\\\\[1\\\\]",i](47.5935,-122.3894,47.6475,-122.3092);out center tags;`;
+      expect((result.structuredContent as { notice?: string }).notice).toContain(expectedRaw);
+      expect(quotedCodeSpans(textOf(result.content))).toContain(expectedRaw);
+    });
+
     it('adds nothing to a page of matches', async () => {
       const result = await runToolContract(openstreetmapQueryNearby, DICKS);
       expect(result.structuredContent).toMatchObject({ totalFound: 1 });
       expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+  });
+
+  describe('joined-value hint composition and guards (#152)', () => {
+    const center = { lat: 47.6205, lon: -122.3493, radius_meters: 3000 };
+
+    it('composes tagHint, joinedHint, nameHint, and trailing in order with newline after nameHint', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      mockQuery.mockResolvedValue({ ...mockResponse, containmentUnchecked: true as const });
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        ...center,
+        tag_key: 'Amenity',
+        tag_value: 'cafe, restaurant',
+        filters: [{ key: 'name', value: "Dick's Drive-In" }],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      const tagIdx = notice.indexOf('retry with amenity=cafe, restaurant');
+      const joinedIdx = notice.indexOf(
+        'Amenity=cafe, restaurant was matched as one literal string.',
+      );
+      const nameIdx = notice.indexOf('Exact equality on name compares the whole value');
+      const trailingIdx = notice.indexOf(`\n${CONTAINMENT_UNCHECKED}`);
+      expect(tagIdx).toBeGreaterThan(-1);
+      expect(joinedIdx).toBeGreaterThan(tagIdx);
+      expect(nameIdx).toBeGreaterThan(joinedIdx);
+      expect(trailingIdx).toBeGreaterThan(nameIdx);
+      expect(notice).not.toContain('cafe,_restaurant');
+      expect(quotedNotice(textOf(result.content))).toBe(notice);
+    });
+
+    it('keeps trailing on the same line after joinedHint when nameHint is absent', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      mockQuery.mockResolvedValue({ ...mockResponse, containmentUnchecked: true as const });
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        ...center,
+        amenity: 'cafe, restaurant',
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('amenity=cafe, restaurant was matched as one literal string.');
+      expect(notice).toContain(`["amenity"~"^(cafe|restaurant)$"]. ${CONTAINMENT_UNCHECKED}`);
+      expect(notice).not.toContain('cafe,_restaurant');
+      expect(quotedNotice(textOf(result.content))).toBe(notice);
+    });
+
+    it('suppresses joinedHint when uncheckedCandidates leaves empty unconfirmed', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      mockQuery.mockResolvedValue({ ...mockResponse, uncheckedCandidates: 2 });
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        ...center,
+        amenity: 'cafe,restaurant',
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).not.toContain('matched as one literal string');
+      expect(notice).not.toContain(RELATION_AREA_CAVEAT);
+      expect(notice).toContain('2 additional candidates across the antimeridian');
+    });
+  });
+
+  describe('Overpass relation-area caveat (#150)', () => {
+    it.each([
+      { label: 'default element_types', element_types: undefined },
+      { label: 'relation-only element_types', element_types: ['relation'] as const },
+      { label: 'way+relation element_types', element_types: ['way', 'relation'] as const },
+    ])(
+      'discloses the Overpass relation-area rule on confirmed-empty nearby with $label',
+      async ({ element_types }) => {
+        mockNormalizeElements.mockReturnValue([]);
+        const result = await runToolContract(openstreetmapQueryNearby, {
+          lat: 47.24285571,
+          lon: -121.84083003,
+          tag_key: 'landuse',
+          tag_value: 'forest',
+          radius_meters: 500,
+          ...(element_types ? { element_types: [...element_types] } : {}),
+        });
+        const notice = `No landuse=forest features found within 500m. Try a larger radius_meters, a different tag, or verify the coordinates. ${RELATION_AREA_CAVEAT}`;
+        expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
+        expect(quotedNotice(textOf(result.content))).toBe(notice);
+      },
+    );
+
+    it.each([
+      { label: 'nodes only', element_types: ['node'] as const },
+      { label: 'ways only', element_types: ['way'] as const },
+      { label: 'nodes and ways', element_types: ['node', 'way'] as const },
+    ])(
+      'omits the relation-area caveat on confirmed-empty nearby when searching $label',
+      async ({ element_types }) => {
+        mockNormalizeElements.mockReturnValue([]);
+        const result = await runToolContract(openstreetmapQueryNearby, {
+          lat: 47.24285571,
+          lon: -121.84083003,
+          tag_key: 'landuse',
+          tag_value: 'forest',
+          radius_meters: 500,
+          element_types: [...element_types],
+        });
+        const notice =
+          'No landuse=forest features found within 500m. Try a larger radius_meters, a different tag, or verify the coordinates.';
+        expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
+        expect(quotedNotice(textOf(result.content))).toBe(notice);
+      },
+    );
+
+    it('omits the relation-area caveat when containmentUnchecked is set', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      mockQuery.mockResolvedValue({ ...mockResponse, containmentUnchecked: true as const });
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        lat: 47.24285571,
+        lon: -121.84083003,
+        tag_key: 'landuse',
+        tag_value: 'forest',
+        radius_meters: 500,
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain(CONTAINMENT_UNCHECKED);
+      expect(notice).not.toContain(RELATION_AREA_CAVEAT);
+    });
+
+    it('discloses Overpass relation-area limits in tool description', () => {
+      expect(openstreetmapQueryNearby.description).toContain('closed ways');
+      expect(openstreetmapQueryNearby.description).toContain('unnamed multipolygon');
+      expect(openstreetmapQueryNearby.description).toContain('radius_meters');
     });
   });
 
@@ -869,15 +1011,13 @@ describe('openstreetmapQueryNearby', () => {
         branch: 'the empty-page notice',
         input: { radius_meters: 100, amenity: '*x*' },
         pois: [],
-        notice:
-          'No amenity=*x* features found within 100m. Try a larger radius_meters, a different tag, or verify the coordinates.',
+        notice: `No amenity=*x* features found within 100m. Try a larger radius_meters, a different tag, or verify the coordinates. ${RELATION_AREA_CAVEAT}`,
       },
       {
         branch: 'the empty-page notice and its spelling hint, across line breaks',
         input: { radius_meters: 100, amenity: 'x\n# heading\n- item' },
         pois: [],
-        notice:
-          'No amenity=x\n# heading\n- item features found within 100m. OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with amenity=x_#_heading_-_item.',
+        notice: `No amenity=x\n# heading\n- item features found within 100m. OpenStreetMap writes primary feature keys and their values in lowercase with underscores, and tags match exactly; retry with amenity=x_#_heading_-_item. ${RELATION_AREA_CAVEAT}`,
       },
       {
         branch: 'the stray-amenity hint, which names the value as sent',
@@ -916,8 +1056,7 @@ describe('openstreetmapQueryNearby', () => {
         radius_meters: 100,
         amenity: 'cafe',
       });
-      const notice =
-        'No amenity=cafe features found within 100m. Try a larger radius_meters, a different tag, or verify the coordinates.';
+      const notice = `No amenity=cafe features found within 100m. Try a larger radius_meters, a different tag, or verify the coordinates. ${RELATION_AREA_CAVEAT}`;
       expect(result.structuredContent).toMatchObject({ notice });
       expect(textOf(result.content).endsWith(`\n> ${notice}`)).toBe(true);
     });
