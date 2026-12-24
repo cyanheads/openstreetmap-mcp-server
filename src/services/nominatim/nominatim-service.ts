@@ -116,6 +116,26 @@ const DIGIT_SUBTAG_PATTERN = /-[A-Za-z_]*\d/;
 /** A four-letter subtag right after the primary subtag, where a script (`Latn`, `Hant`) sits. */
 const FOUR_LETTER_SUBTAG_PATTERN = /^-[A-Za-z]{4}(?=[-_]|$)/;
 
+/** A two-letter region subtag at the start of a remaining tail (`-TW`, `-RS`), bounded by `-`, `_`, or end. */
+const REGION_SUBTAG_PATTERN = /^-[A-Za-z]{2}(?=[-_]|$)/;
+
+/**
+ * Sinophone regions whose bare `zh-<REGION>` tag implies a script OSM keys names by (#155).
+ * OSM carries `name:zh-Hant` / `name:zh-Hans` in the hundreds of thousands against a handful of
+ * regional keys, so Nominatim would otherwise skip straight to `name:zh`. Kept static rather than
+ * `Intl.Locale.maximize()`, which diverges between Bun and Node (e.g. `zh-US`), throws on
+ * validator-accepted tails, synthesizes `Hans` for unknown regions, and exceeds the linear CPU
+ * ceiling on long lists.
+ */
+const CHINESE_REGION_SCRIPTS = new Map<string, 'zh-Hant' | 'zh-Hans'>([
+  ['TW', 'zh-Hant'],
+  ['HK', 'zh-Hant'],
+  ['MO', 'zh-Hant'],
+  ['CN', 'zh-Hans'],
+  ['SG', 'zh-Hans'],
+  ['MY', 'zh-Hans'],
+]);
+
 /**
  * The ISO 15924 script codes of the IANA language subtag registry (2026-11-18), lowercased. Four
  * letters after the primary subtag are not always a script: `name:roa-tara`, the Wikipedia code
@@ -130,17 +150,25 @@ const SCRIPT_SUBTAGS = new Set(
 /**
  * Nominatim drops any digit-bearing tag and matches name keys case-sensitively (#134).
  * Convert ICU separators before cutting numeric subtags so es_419 and es-419 agree (#144).
+ * When a `zh` tag carries a recognized two-letter region with no explicit script, supply its
+ * implied `zh-Hant` or `zh-Hans` fallback while preserving the tag's own region casing (#155).
  */
 function normalizeTag(primary: string, tail: string): { tag: string; fallback?: string } {
   const rest = tail.replace(UNDERSCORE_SUBTAGS_PATTERN, (subtags) => subtags.replaceAll('_', '-'));
   const cut = rest.search(DIGIT_SUBTAG_PATTERN);
   const subtags = cut === -1 ? rest : rest.slice(0, cut);
   const script = FOUR_LETTER_SUBTAG_PATTERN.exec(subtags)?.[0].slice(1).toLowerCase();
-  if (!script || !SCRIPT_SUBTAGS.has(script)) return { tag: primary + subtags };
+  if (!script || !SCRIPT_SUBTAGS.has(script)) {
+    const tag = primary + subtags;
+    if (primary !== 'zh') return { tag };
+    const region = REGION_SUBTAG_PATTERN.exec(subtags)?.[0].slice(1).toUpperCase();
+    const fallback = region ? CHINESE_REGION_SCRIPTS.get(region) : undefined;
+    return fallback ? { tag, fallback } : { tag };
+  }
   const prefix = `${primary}-${script.charAt(0).toUpperCase()}${script.slice(1)}`;
   const remaining = subtags.slice(5);
   const tag = prefix + remaining;
-  return /^-[A-Za-z]{2}(?=[-_]|$)/.test(remaining) ? { tag, fallback: prefix } : { tag };
+  return REGION_SUBTAG_PATTERN.test(remaining) ? { tag, fallback: prefix } : { tag };
 }
 
 interface LanguagePreference {
@@ -152,9 +180,10 @@ interface LanguagePreference {
 
 /**
  * Nominatim sorts by descending weight (stable), then inserts the primary after every
- * hyphenated tag unless explicitly listed. For sr-Latn-RS we need sr-Latn before sr (#146).
- * Supply sr ourselves only when this region owns the first fallback to it, or we'd suppress
- * a higher-priority tag's implicit sr. Explicit entries always keep their own weights.
+ * hyphenated tag unless explicitly listed. For sr-Latn-RS (#146) or zh-TW (#155) we need the
+ * script before the primary. Supply the primary ourselves only when this region owns the first
+ * fallback to it, or we'd suppress a higher-priority tag's implicit primary. Explicit entries
+ * always keep their own weights.
  */
 export function toNominatimLanguage(value: string, includeFallbacks = true): string {
   const parts = value.split(',');

@@ -173,9 +173,20 @@ describe('NominatimService', () => {
       },
     );
 
-    describe.each(['search', 'reverse', 'lookup'] as const)('/%s (#146)', (endpoint) => {
-      it.each(['sr-Latn-RS', 'sr_Latn_RS'])('expands %s before dispatch', async (language) => {
-        expect(await sent(endpoint, language)).toBe('sr-Latn-RS,sr-Latn,sr');
+    describe.each(['search', 'reverse', 'lookup'] as const)('/%s (#146, #155)', (endpoint) => {
+      it.each([
+        ['sr-Latn-RS', 'sr-Latn-RS,sr-Latn,sr'],
+        ['sr_Latn_RS', 'sr-Latn-RS,sr-Latn,sr'],
+        ['zh-TW', 'zh-TW,zh-Hant,zh'],
+        ['zh_TW', 'zh-TW,zh-Hant,zh'],
+        ['zh-HK', 'zh-HK,zh-Hant,zh'],
+        ['zh-MO', 'zh-MO,zh-Hant,zh'],
+        ['zh-CN', 'zh-CN,zh-Hans,zh'],
+        ['zh_CN', 'zh-CN,zh-Hans,zh'],
+        ['zh-SG', 'zh-SG,zh-Hans,zh'],
+        ['zh-MY', 'zh-MY,zh-Hans,zh'],
+      ])('expands %s to %s before dispatch', async (language, expected) => {
+        expect(await sent(endpoint, language)).toBe(expected);
       });
     });
 
@@ -591,7 +602,7 @@ describe('NominatimService', () => {
  * (#144), rule 2 lowercases a primary subtag, rule 3 cuts a tag before its first subtag carrying
  * a digit, and nothing else in an accepted value moves.
  */
-describe('toNominatimLanguage (#134, #144)', () => {
+describe('toNominatimLanguage (#134, #144, #146, #155)', () => {
   /**
    * #144: each value is sent exactly as its hyphen spelling is — the second column is what the
    * rewrite makes of the hyphen spelling, pinned in the table below and byte for byte where it is
@@ -602,11 +613,21 @@ describe('toNominatimLanguage (#134, #144)', () => {
     ['EN_US', 'en-US'],
     ['pt_BR', 'pt-BR'],
     ['es_419', 'es'],
+    ['zh_419', 'zh'],
     ['zh_Hant', 'zh-Hant'],
     ['sr_Latn', 'sr-Latn'],
     ['zh_Hant_TW', 'zh-Hant-TW,zh-Hant,zh'],
     ['sr_Latn_RS', 'sr-Latn-RS,sr-Latn,sr'],
     ['YUE_Hant_HK', 'yue-Hant-HK,yue-Hant,yue'],
+    ['zh_TW', 'zh-TW,zh-Hant,zh'],
+    ['ZH_TW', 'zh-TW,zh-Hant,zh'],
+    ['zh_HK', 'zh-HK,zh-Hant,zh'],
+    ['zh_MO', 'zh-MO,zh-Hant,zh'],
+    ['zh_CN', 'zh-CN,zh-Hans,zh'],
+    ['ZH_CN', 'zh-CN,zh-Hans,zh'],
+    ['zh_SG', 'zh-SG,zh-Hans,zh'],
+    ['zh_MY', 'zh-MY,zh-Hans,zh'],
+    ['zh_TW_x', 'zh-TW_x,zh-Hant,zh'],
     ['ja_RM', 'ja-RM'],
     ['en_419', 'en'],
     ['es_419_x', 'es'],
@@ -630,7 +651,10 @@ describe('toNominatimLanguage (#134, #144)', () => {
     // … and a region or variant keeps the case it was given.
     ['EN-US', 'en-US'],
     ['En-us', 'en-us'],
+    ['ZH_tw', 'zh_tw'],
     ['ZH-Hant-TW', 'zh-Hant-TW,zh-Hant,zh'],
+    ['zh-Hans-TW', 'zh-Hans-TW,zh-Hans,zh'],
+    ['zh-Hant-CN', 'zh-Hant-CN,zh-Hant,zh'],
     // An ISO 15924 script right after the primary is sent as OSM keys spell it …
     ['sr-latn', 'sr-Latn'],
     ['SR-LATN', 'sr-Latn'],
@@ -644,18 +668,35 @@ describe('toNominatimLanguage (#134, #144)', () => {
     ['en-abcd-US', 'en-abcd-US'],
     // Rule 3: a digit-bearing subtag and everything after it in the tag are cut …
     ['es-419', 'es'],
+    ['zh-419', 'zh'],
+    ['zh-001', 'zh'],
     ['de-CH-1996', 'de-CH'],
     ['sl-rozaj-biske-1994', 'sl-rozaj-biske'],
     ['en-a1b-US', 'en'],
     ['en-001;q=0.8', 'en;q=0.8'],
     // … wherever in the subtag the digit sits: Nominatim reads no part that holds one.
     ['en-US_4', 'en'],
+    ['zh-TW_4', 'zh'],
     ['en-x_y-9', 'en-x_y'],
     ['sr-latn_RM-1', 'sr-Latn_RM'],
     // … together with rule 2, part by part, leaving weights and spacing as given.
     ['ES-419', 'es'],
     ['EN-US,es-419;q=0.9,*;q=0.5', 'en-US,es;q=0.9,*;q=0.5'],
     [' Fr-CA;q = 0.7 , DE ', ' fr-CA;q = 0.7 , de '],
+    // #155: regional Chinese tags imply Hant or Hans while preserving the tag's own region casing.
+    ['zh-TW', 'zh-TW,zh-Hant,zh'],
+    ['zh-HK', 'zh-HK,zh-Hant,zh'],
+    ['zh-MO', 'zh-MO,zh-Hant,zh'],
+    ['zh-CN', 'zh-CN,zh-Hans,zh'],
+    ['zh-SG', 'zh-SG,zh-Hans,zh'],
+    ['zh-MY', 'zh-MY,zh-Hans,zh'],
+    ['ZH-tw', 'zh-tw,zh-Hant,zh'],
+    ['zh-Tw', 'zh-Tw,zh-Hant,zh'],
+    ['ZH-cn', 'zh-cn,zh-Hans,zh'],
+    ['zh-TW-1996', 'zh-TW,zh-Hant,zh'],
+    ['zh-TW-', 'zh-TW-,zh-Hant,zh'],
+    ['zh-TW_x', 'zh-TW_x,zh-Hant,zh'],
+    ['zh-TW-x-priv', 'zh-TW-x-priv,zh-Hant,zh'],
   ])('rewrites %j as %j', (value, expected) => {
     expect(toNominatimLanguage(value)).toBe(expected);
   });
@@ -685,8 +726,32 @@ describe('toNominatimLanguage (#134, #144)', () => {
     ['sr-Latn-419', 'sr-Latn'],
     ['sr-Latn-RS-1996', 'sr-Latn-RS,sr-Latn,sr'],
     ['\nZH_Hant_TW;\nQ = 0.0, ,*', '\nzh-Hant-TW;\nQ = 0.0,zh-Hant;\nQ = 0.0,zh;\nQ = 0.0, ,*'],
-  ])('preserves preference order for %j (#146)', (value, expected) => {
+    // #155: regional Chinese implied script reuses the same weight and tie-breaking mechanics.
+    ['zh-TW;q=0.8', 'zh-TW;q=0.8,zh-Hant;q=0.8,zh;q=0.8'],
+    ['zh-TW,zh-Hans;q=0.5', 'zh-TW,zh-Hant,zh,zh-Hans;q=0.5'],
+    ['zh-TW,zh;q=0.1', 'zh-TW,zh-Hant,zh;q=0.1'],
+    ['zh-Hans,zh-TW;q=0.5', 'zh-Hans,zh-TW;q=0.5,zh-Hant;q=0.5'],
+    ['zh-TW,zh-Hant;q=0.1', 'zh-TW,zh,zh-Hant;q=0.1'],
+    ['zh-TW,zh-hant;q=0.1', 'zh-TW,zh,zh-Hant;q=0.1'],
+    ['zh-TW,zh-CN', 'zh-TW,zh-Hant,zh,zh-CN,zh-Hans'],
+    ['zh-TW,zh-HK', 'zh-TW,zh-Hant,zh,zh-HK'],
+    ['zh-TW;q=0.5,zh-HK', 'zh-TW;q=0.5,zh-HK,zh-Hant,zh'],
+    ['zh-US,zh-TW', 'zh-US,zh-TW,zh-Hant'],
+    ['zh-TW,zh-US', 'zh-TW,zh-Hant,zh,zh-US'],
+    ['zh-TW,zh-Hant-TW', 'zh-TW,zh-Hant,zh,zh-Hant-TW'],
+    ['\nZH_TW;\nQ = 0.0, ,*', '\nzh-TW;\nQ = 0.0,zh-Hant;\nQ = 0.0,zh;\nQ = 0.0, ,*'],
+  ])('preserves preference order for %j (#146, #155)', (value, expected) => {
     expect(toNominatimLanguage(value)).toBe(expected);
+  });
+
+  it.each([
+    ['zh_Hant_TW', 'zh-Hant-TW'],
+    ['zh-TW', 'zh-TW'],
+    ['zh_TW', 'zh-TW'],
+    ['ZH-tw', 'zh-tw'],
+    ['zh_CN;q=0.8,zh_TW;q=0.5', 'zh-CN;q=0.8,zh-TW;q=0.5'],
+  ])('normalizes %j without adding fallbacks when includeFallbacks is false', (value, expected) => {
+    expect(toNominatimLanguage(value, false)).toBe(expected);
   });
 
   it.each([
@@ -694,6 +759,21 @@ describe('toNominatimLanguage (#134, #144)', () => {
     'en-us',
     'zh-Hant',
     'zh-Hant-TW,zh-Hant,zh',
+    'zh-TW,zh-Hant,zh',
+    'zh-US',
+    'zh-ZZ',
+    'zh-XX',
+    'zh-yue-HK',
+    'zh-cmn-TW',
+    'zh-',
+    'zh--TW',
+    'zh-TWX',
+    'zh_tw',
+    'en-US',
+    'fr-CA',
+    'sr-RS',
+    'pt-BR',
+    'yue-HK',
     'sr-Latn',
     'be-tarask',
     'roa-tara',
@@ -769,6 +849,12 @@ describe('toNominatimLanguage cost (#134, #144)', () => {
     { shape: 'a long run of _x in one subtag', make: (n: number) => `EN-${repeated('_x', n)}` },
     // #144: the `_` script and region take a `-` before the cut and the script steps run.
     { shape: 'many script-and-region parts', make: (n: number) => repeated('ZH_Hant_TW,', n) },
+    // #155: regional Chinese implied-script lookup stays O(1) per part.
+    { shape: 'many regional Chinese parts', make: (n: number) => repeated('zh-TW,', n) },
+    {
+      shape: 'many underscore regional Chinese parts with line breaks',
+      make: (n: number) => `${repeated('zh_TW;\nQ = 0.5,\r\nzh_CN,', n)}zh-Hant;q=0`,
+    },
     {
       shape: 'weighted regions with line breaks and a late explicit script',
       make: (n: number) => `${repeated('sr-Latn-RS;\nQ = 0.5,\r\nsr-Cyrl-BA,', n)}sr-Latn;q=0`,
