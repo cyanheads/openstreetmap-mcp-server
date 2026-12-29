@@ -731,7 +731,7 @@ describe('advertised search-mode requirement', () => {
  * (`" \ [ ] ; ( )` in keys; `" \` in exact values; `" \ ;` in `list_item` values). #154 and #155
  * add 0 B to the advertised schema.
  *
- * Re-measured at 70,602 B (+6,554 B) for #156, #159, #160, #161, #162, #163, #164, #165, and #166
+ * Re-measured at 70,631 B (+6,583 B) for #156, #159, #160, #161, #162, #163, #164, #165, and #166
  * (#158 adds 0 B to the advertised schema): #161 adds `namedetails` input/output and honest
  * `extratags`/`tagSelectionCaveat` subset wording across all three Nominatim tools; #163 adds
  * `"in"` category phrasing guidance on `openstreetmap_search_places` `query`; #164 adds
