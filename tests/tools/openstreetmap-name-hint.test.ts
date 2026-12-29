@@ -645,6 +645,68 @@ describe('nameSearchHint', () => {
         ),
       );
     });
+
+    it.each([
+      { label: 'façade (cedilla)', value: 'façade', expected: 'fa(ç|c)ade' },
+      { label: 'NFD Vietnamese e + U+0323 + U+0302', value: 'e\u0323\u0302', expected: '(ệ|e)' },
+      {
+        label: 'exact 30-mark boundary',
+        value: `e${'\u0301'.repeat(30)}`,
+        expected: `(é${'\u0301'.repeat(29)}|e)`,
+      },
+      {
+        label: 'two separate 30-mark runs',
+        value: `a${'\u0301'.repeat(30)}b${'\u0301'.repeat(30)}`,
+        expected: `(á${'\u0301'.repeat(29)}|a)(b${'\u0301'.repeat(30)}|b)`,
+      },
+      {
+        label: '30 astral combining marks beside Café',
+        value: `Café${'\u{1D167}'.repeat(30)}`,
+        expected: `Caf(é|e)${'\u{1D167}'.repeat(30)}`,
+      },
+    ])('still folds accents within the 30 combining-mark limit: $label', ({ value, expected }) => {
+      expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
+        bothRoutes(
+          'name',
+          `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
+          `[out:json][timeout:25];nwr["name"~"${expected}",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+        ),
+      );
+    });
+
+    it.each([
+      {
+        label: '31 consecutive acute marks',
+        value: `e${'\u0301'.repeat(31)}`,
+        expected: `e${'\u0301'.repeat(31)}`,
+      },
+      {
+        label: '31 mixed combining marks',
+        value: `a${'\u0301'.repeat(16)}${'\u0323'.repeat(15)}`,
+        expected: `a${'\u0301'.repeat(16)}${'\u0323'.repeat(15)}`,
+      },
+      {
+        label: '31 combining marks with ERE specials',
+        value: `e${'\u0301'.repeat(31)}(x).[1]`,
+        expected: `e${'\u0301'.repeat(31)}\\\\(x\\\\)\\\\.\\\\[1\\\\]`,
+      },
+      {
+        label: '31 astral combining marks',
+        value: `Café${'\u{1D167}'.repeat(31)}`,
+        expected: `Café${'\u{1D167}'.repeat(31)}`,
+      },
+    ])(
+      'returns escaped literal ERE when consecutive combining marks exceed 30: $label',
+      ({ value, expected }) => {
+        expect(nameSearchHint(resolved({ tag_key: 'name', tag_value: value }), { box })).toBe(
+          bothRoutes(
+            'name',
+            `{"query":${JSON.stringify(value)},"viewbox":{"west":-122.36,"south":47.58,"east":-122.29,"north":47.63},"bounded":true}`,
+            `[out:json][timeout:25];nwr["name"~"${expected}",i](47.58,-122.36,47.63,-122.29);out center tags;`,
+          ),
+        );
+      },
+    );
   });
 });
 
@@ -745,4 +807,36 @@ describe('nameSearchHint cost', () => {
     },
     0,
   );
+
+  it('keeps foldNameRegex linear on long combining-mark runs', () => {
+    const baseSize = 1_000;
+    const maxSize = 64_000;
+    const shapes = [
+      (n: number) => ({
+        tagKey: 'name',
+        tagValue: `a${'\u0301'.repeat(n / 2)}${'\u0323'.repeat(n / 2)}`,
+      }),
+      (n: number) => ({
+        tagKey: 'name',
+        tagValue: `a${'\u0301'.repeat(15)}${'\u0323'.repeat(15)}`.repeat(Math.floor(n / 31)),
+      }),
+    ];
+    for (const make of shapes) {
+      const base = make(baseSize);
+      cpuMicrosPerCall(base, baseSize);
+      for (let chars = baseSize * 2; chars <= maxSize; chars *= 2) {
+        const input = make(chars);
+        let growth = Number.POSITIVE_INFINITY;
+        let perCall = Number.POSITIVE_INFINITY;
+        for (let pair = 0; pair < PAIRS; pair++) {
+          const baseline = cpuMicrosPerCall(base, baseSize);
+          const spent = cpuMicrosPerCall(input, chars);
+          perCall = Math.min(perCall, spent);
+          growth = Math.min(growth, spent / baseline);
+        }
+        expect(growth, `${chars} characters`).toBeLessThan(4 * (chars / baseSize));
+        expect(perCall, `${chars} characters, µs per call`).toBeLessThan(chars);
+      }
+    }
+  }, 0);
 });

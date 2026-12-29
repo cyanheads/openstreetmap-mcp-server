@@ -74,6 +74,35 @@ const DASH_SPACE_GROUP = '( |\u00A0|\u202F|-|\u2010|\u2011|\u2012|\u2013|\u2014|
 
 const COMBINING_DIACRITIC_RE = /[\u0300-\u036f]/g;
 const UNICODE_LETTER_RE = /^\p{L}$/u;
+const UNICODE_MARK_RE = /^\p{M}$/u;
+
+/** Maximum consecutive combining marks (`\p{M}`) admitted to `normalize('NFC')` (Unicode stream-safe limit). */
+const MAX_COMBINING_MARK_RUN = 30;
+
+function hasLongCombiningMarkRun(value: string): boolean {
+  let run = 0;
+  for (let i = 0; i < value.length; ) {
+    const code = value.charCodeAt(i);
+    if (code < 0x0300) {
+      run = 0;
+      i++;
+      continue;
+    }
+    const cp = value.codePointAt(i);
+    const width = cp !== undefined && cp > 0xffff ? 2 : 1;
+    const isMark =
+      isCombiningDiacritic(code) ||
+      UNICODE_MARK_RE.test(width === 2 ? value.slice(i, i + 2) : value.charAt(i));
+    if (isMark) {
+      run++;
+      if (run > MAX_COMBINING_MARK_RUN) return true;
+    } else {
+      run = 0;
+    }
+    i += width;
+  }
+  return false;
+}
 
 function isApostropheCode(code: number): boolean {
   return (
@@ -106,14 +135,18 @@ function isAsciiLetter(code: number): boolean {
 }
 
 /**
- * NFC-normalizes a validated tag value and builds the printed Overpass ERE in one linear pass
- * (#154): literal runs escape ERE specials via {@link qlRegexLiteral}, while apostrophe variants,
- * dash/space variants, and NFC `\p{L}[\u0300-\u036f]*` accented-letter clusters expand to ERE
- * alternation groups without escaping the added groups. Scoping accents to letter clusters whose
- * NFD strips `U+0300–U+036F` marks to a non-empty base differing from NFD leaves non-letters
- * (`≠`), Hangul (`한`), Japanese dakuten (`が`), and standalone combining marks untouched.
+ * NFC-normalizes a validated tag value (within the 30 consecutive combining-mark limit) and builds
+ * the printed Overpass ERE in one linear pass (#154): literal runs escape ERE specials via
+ * {@link qlRegexLiteral}, while apostrophe variants, dash/space variants, and NFC
+ * `\p{L}[\u0300-\u036f]*` accented-letter clusters expand to ERE alternation groups without
+ * escaping the added groups. Values carrying more than 30 consecutive combining marks bypass
+ * `normalize('NFC')` and return {@link qlRegexLiteral} directly. Scoping accents to letter
+ * clusters whose NFD strips `U+0300–U+036F` marks to a non-empty base differing from NFD leaves
+ * non-letters (`≠`), Hangul (`한`), Japanese dakuten (`が`), and standalone combining marks
+ * untouched.
  */
 function foldNameRegex(value: string): string {
+  if (hasLongCombiningMarkRun(value)) return qlRegexLiteral(value);
   const nfc = value.normalize('NFC');
   const len = nfc.length;
   let parts: string[] | undefined;
