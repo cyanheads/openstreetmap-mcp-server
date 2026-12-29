@@ -140,8 +140,50 @@ describe('resolveTagInput', () => {
       });
     });
 
-    it.each(['', ' \t '])('rejects an explicitly blank primary value: %j', (tag_value) => {
-      expect(resolveTagInput({ tag_key: 'shop', tag_value })).toEqual({ error: 'blank' });
+    it.each(['', ' \t '])(
+      'treats a blank primary value as key existence (#156): %j',
+      (tag_value) => {
+        expect(resolveTagInput({ tag_key: 'shop', tag_value })).toEqual({ tagKey: 'shop' });
+      },
+    );
+
+    it.each(['', ' \t '])('treats a blank filter value as key existence (#156): %j', (value) => {
+      expect(
+        resolveTagInput({
+          amenity: 'cafe',
+          filters: [{ key: 'name', value }],
+        }),
+      ).toEqual({
+        tagKey: 'amenity',
+        tagValue: 'cafe',
+        filters: [{ tagKey: 'name' }],
+      });
+    });
+
+    it.each([
+      { label: 'empty key only', filter: { key: '' } },
+      { label: 'whitespace key only', filter: { key: ' \t ' } },
+      { label: 'blank key and blank value', filter: { key: '', value: '' } },
+      { label: 'whitespace key and whitespace value', filter: { key: ' ', value: '  ' } },
+      { label: 'blank key with list_item', filter: { key: '', match: 'list_item' as const } },
+    ])('rejects a blank filter key as blank (#156): $label', ({ filter }) => {
+      expect(resolveTagInput({ amenity: 'cafe', filters: [filter] })).toEqual({ error: 'blank' });
+    });
+
+    it('combines blank values with #152 and #153 filters (#156)', () => {
+      expect(
+        resolveTagInput({
+          tag_key: 'shop',
+          tag_value: '',
+          filters: [
+            { key: 'name', value: 'HEYTEA (South Lake Union)' },
+            { key: 'website', value: ' \t ' },
+          ],
+        }),
+      ).toEqual({
+        tagKey: 'shop',
+        filters: [{ tagKey: 'name', tagValue: 'HEYTEA (South Lake Union)' }, { tagKey: 'website' }],
+      });
     });
 
     it('rejects duplicates in later entries after trimming', () => {
@@ -347,11 +389,35 @@ describe('list-item match mode (#83)', () => {
     ).toEqual({ error: 'both' });
   });
 
-  it('keeps blank ahead of the list-item check for an explicitly blank value', () => {
-    expect(
-      resolveTagInput({ tag_key: 'cuisine', tag_value: '  ', tag_value_match: 'list_item' }),
-    ).toEqual({ error: 'blank' });
-  });
+  it.each([
+    {
+      label: 'primary tag_value ""',
+      input: { tag_key: 'cuisine', tag_value: '', tag_value_match: 'list_item' as const },
+    },
+    {
+      label: 'primary tag_value whitespace',
+      input: { tag_key: 'cuisine', tag_value: '  ', tag_value_match: 'list_item' as const },
+    },
+    {
+      label: 'filter value ""',
+      input: {
+        amenity: 'restaurant',
+        filters: [{ key: 'cuisine', value: '', match: 'list_item' as const }],
+      },
+    },
+    {
+      label: 'filter value whitespace',
+      input: {
+        amenity: 'restaurant',
+        filters: [{ key: 'cuisine', value: ' \t ', match: 'list_item' as const }],
+      },
+    },
+  ])(
+    'rejects list_item with a blank value as list_item_without_value (#156): $label',
+    ({ input }) => {
+      expect(resolveTagInput(input)).toEqual({ error: 'list_item_without_value' });
+    },
+  );
 
   it.each(['"', '\\', ';'])(
     'rejects %j in a list-item value as invalid_chars, primary and filter alike (#153)',
@@ -524,7 +590,8 @@ describe('invalidTagMessage', () => {
     expect(invalidTagMessage('invalid_chars')).toContain('exact values');
     expect(invalidTagMessage('invalid_chars')).toContain('list_item');
     expect(invalidTagMessage('invalid_chars')).toContain('openstreetmap_query_raw');
-    expect(invalidTagMessage('blank')).toContain('omit');
+    expect(invalidTagMessage('blank')).toContain('Filter keys');
+    expect(invalidTagMessage('blank')).not.toContain('supplied values');
     expect(invalidTagMessage('duplicate_key')).toContain('unique');
   });
 

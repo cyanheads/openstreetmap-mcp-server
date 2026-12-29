@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   joinedValueHint,
+  literalWildcardHint,
   PRIMARY_FEATURE_KEYS,
   tagRetryHint,
 } from '@/mcp-server/tools/definitions/openstreetmap-tag-hint.js';
@@ -146,9 +147,59 @@ describe('tagRetryHint', () => {
       input: { tag_key: 'amenity', tag_value: 'PARK', tag_value_match: 'list_item' as const },
       hint: 'In OpenStreetMap this category is tagged leisure=park, not amenity=PARK; retry with tag_key "leisure" and tag_value "park".',
     },
+    {
+      label: 'spaced everyday term Gas Station (#162)',
+      input: { amenity: 'Gas Station' },
+      hint: 'In OpenStreetMap this category is tagged amenity=fuel, not amenity=Gas Station; retry with tag_key "amenity" and tag_value "fuel".',
+    },
+    {
+      label: 'capitalized key with spaced everyday term Gas Station (#162)',
+      input: { tag_key: 'Amenity', tag_value: 'Gas Station' },
+      hint: 'In OpenStreetMap this category is tagged amenity=fuel, not Amenity=Gas Station; retry with tag_key "amenity" and tag_value "fuel".',
+    },
+    {
+      label: 'spaced British spelling Movie Theatre (#162)',
+      input: { amenity: 'Movie Theatre' },
+      hint: 'In OpenStreetMap this category is tagged amenity=cinema, not amenity=Movie Theatre; retry with tag_key "amenity" and tag_value "cinema".',
+    },
+    {
+      label: 'capitalized Gym (#162)',
+      input: { amenity: 'Gym' },
+      hint: 'In OpenStreetMap this category is tagged leisure=fitness_centre, not amenity=Gym; retry with tag_key "leisure" and tag_value "fitness_centre".',
+    },
+    {
+      label: 'capitalized hyphenated Gas-Station (#162)',
+      input: { amenity: 'Gas-Station' },
+      hint: 'In OpenStreetMap this category is tagged amenity=fuel, not amenity=Gas-Station; retry with tag_key "amenity" and tag_value "fuel".',
+    },
+    {
+      label: 'spaced-hyphen everyday term gas - station (#162)',
+      input: { amenity: 'gas - station' },
+      hint: 'In OpenStreetMap this category is tagged amenity=fuel, not amenity=gas - station; retry with tag_key "amenity" and tag_value "fuel".',
+    },
   ])('names the stray key once when the corrected value is a stray: $label', ({ input, hint }) => {
     expect(tagRetryHint(resolved(input))).toBe(hint);
   });
+
+  it.each([
+    {
+      input: { amenity: 'gas_station' },
+      hint: 'In OpenStreetMap this category is tagged amenity=fuel, not amenity=gas_station; retry with tag_key "amenity" and tag_value "fuel".',
+    },
+    {
+      input: { amenity: 'movie_theatre' },
+      hint: 'In OpenStreetMap this category is tagged amenity=cinema, not amenity=movie_theatre; retry with tag_key "amenity" and tag_value "cinema".',
+    },
+    {
+      input: { amenity: 'subway_station' },
+      hint: 'In OpenStreetMap this category is tagged station=subway, not amenity=subway_station; retry with tag_key "station" and tag_value "subway".',
+    },
+  ])(
+    'returns the #162 hint for a conventionally spelled everyday term: $input.amenity',
+    ({ input, hint }) => {
+      expect(tagRetryHint(resolved(input))).toBe(hint);
+    },
+  );
 
   it('returns the #84 hint unchanged for a conventionally spelled stray', () => {
     expect(tagRetryHint(resolved({ amenity: 'museum' }))).toBe(
@@ -284,5 +335,94 @@ describe('joinedValueHint (#152)', () => {
     },
   ])('returns nothing for $label', ({ input }) => {
     expect(joinedValueHint(resolved(input))).toBeUndefined();
+  });
+});
+
+describe('literalWildcardHint (#158)', () => {
+  it('explains an exact single non-primary * entry on primary or filter (trimmed)', () => {
+    expect(literalWildcardHint(resolved({ tag_key: 'cuisine', tag_value: '*' }))).toBe(
+      'cuisine=* was matched as a literal "*"; omit the value to match any cuisine.',
+    );
+    expect(
+      literalWildcardHint(
+        resolved({ amenity: 'restaurant', filters: [{ key: 'cuisine', value: ' * ' }] }),
+      ),
+    ).toBe('cuisine=* was matched as a literal "*"; omit the value to match any cuisine.');
+  });
+
+  it('tells list_item single entries to drop value and match field', () => {
+    expect(
+      literalWildcardHint(
+        resolved({ tag_key: 'cuisine', tag_value: '*', tag_value_match: 'list_item' }),
+      ),
+    ).toBe(
+      'cuisine∋* was matched as a literal "*"; omit tag_value and tag_value_match to match any cuisine.',
+    );
+    expect(
+      literalWildcardHint(
+        resolved({
+          amenity: 'restaurant',
+          filters: [{ key: 'cuisine', value: '*', match: 'list_item' }],
+        }),
+      ),
+    ).toBe(
+      'cuisine∋* was matched as a literal "*"; omit value and match on that filter to match any cuisine.',
+    );
+  });
+
+  it('lists multiple non-primary * entries in chain order and notes list_item fields when used', () => {
+    expect(
+      literalWildcardHint(
+        resolved({
+          amenity: 'restaurant',
+          filters: [
+            { key: 'cuisine', value: '*' },
+            { key: 'wheelchair', value: '*' },
+          ],
+        }),
+      ),
+    ).toBe(
+      'cuisine=*, wheelchair=* were each matched as a literal "*"; omit their values to match any value for those keys.',
+    );
+    expect(
+      literalWildcardHint(
+        resolved({
+          tag_key: 'cuisine',
+          tag_value: '*',
+          tag_value_match: 'list_item',
+          filters: [{ key: 'wheelchair', value: '*' }],
+        }),
+      ),
+    ).toBe(
+      'cuisine∋*, wheelchair=* were each matched as a literal "*"; omit their values to match any value for those keys. Also omit tag_value_match where list_item was set.',
+    );
+    expect(
+      literalWildcardHint(
+        resolved({
+          tag_key: 'cuisine',
+          tag_value: '*',
+          tag_value_match: 'list_item',
+          filters: [{ key: 'wheelchair', value: '*', match: 'list_item' }],
+        }),
+      ),
+    ).toBe(
+      'cuisine∋*, wheelchair∋* were each matched as a literal "*"; omit their values to match any value for those keys. Also omit tag_value_match and match where list_item was set.',
+    );
+  });
+
+  it.each([
+    { label: 'lowercase primary key amenity=*', input: { amenity: '*' } },
+    { label: 'capitalized primary key Amenity=*', input: { tag_key: 'Amenity', tag_value: '*' } },
+    {
+      label: 'spaced capitalized primary key Public Transport=*',
+      input: { tag_key: 'Public Transport', tag_value: '*' },
+    },
+    {
+      label: 'non-primary value containing * alongside text',
+      input: { tag_key: 'name', tag_value: '*cafe*' },
+    },
+    { label: 'non-primary key existence', input: { tag_key: 'cuisine' } },
+  ])('returns nothing for $label', ({ input }) => {
+    expect(literalWildcardHint(resolved(input))).toBeUndefined();
   });
 });

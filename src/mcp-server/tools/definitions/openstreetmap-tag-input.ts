@@ -131,17 +131,19 @@ const LIST_ITEM_VALUE_METACHAR_PATTERN = /["\\;]/;
 
 /**
  * Validate the mutually-exclusive amenity / tag_key modes and their additional filters.
- * Omitted values mean existence; explicit blanks are rejected. Duplicate trimmed keys
- * are rejected across the whole chain, including the primary tag.
+ * Omitted or blank values mean key existence (`tagValue` omitted); blank filter keys are
+ * rejected. Duplicate trimmed keys are rejected across the whole chain, including the primary tag.
  * Values are trimmed on resolution, not just for the presence check: Overpass matches tag values
  * exactly, so a padded value interpolated into `["key"="value"]` matches nothing while looking
- * like a geographic miss. Trimming runs before `*` normalization and metacharacter checks, so
- * `" * "` reads as `*` and whitespace around a metacharacter is still rejected.
+ * like a geographic miss. Trimming runs before blank/wildcard normalization and metacharacter
+ * checks, so `" * "` reads as `*`, `" \t "` reads as omitted, and whitespace around a metacharacter
+ * is still rejected.
  *
- * After trimming, `*` on `amenity` or on `tag_value` / `filters[].value` under an exact
- * lowercase key in {@link PRIMARY_FEATURE_KEYS} resolves to key existence (`tagValue` omitted)
- * and drops `list_item` on that entry (#152); `tag_value_match: "list_item"` beside the
- * `amenity` shortcut stays rejected before value inspection. Non-primary keys keep `*` literal.
+ * After trimming, an empty `tag_value` or `filters[].value` resolves to key existence (`tagValue`
+ * omitted, #156). `*` on `amenity` or on `tag_value` / `filters[].value` under an exact lowercase
+ * key in {@link PRIMARY_FEATURE_KEYS} also resolves to key existence and drops `list_item` on that
+ * entry (#152); `tag_value_match: "list_item"` beside the `amenity` shortcut stays rejected before
+ * value inspection. Non-primary keys keep `*` literal.
  *
  * Per-context metacharacter checks (#153) run on the resolved key/value: keys disallow
  * `" \ [ ] ; ( )`, exact values disallow `"` and `\`, and `list_item` values disallow `"`,
@@ -149,8 +151,8 @@ const LIST_ITEM_VALUE_METACHAR_PATTERN = /["\\;]/;
  *
  * A `list_item` mode lands on the resolved filter; `exact` is dropped, so an explicit exact
  * resolves to exactly what a legacy call did. A list-item match with no value — on key
- * existence, or on the amenity shortcut, which takes no mode — is rejected rather than
- * silently read as exact.
+ * existence (omitted or blank value), or on the amenity shortcut, which takes no mode — is
+ * rejected rather than silently read as exact.
  */
 export function resolveTagInput(input: {
   amenity?: string | undefined;
@@ -180,7 +182,7 @@ export function resolveTagInput(input: {
 
   const keys = new Set<string>();
   for (const tag of [primary, ...filters]) {
-    if (!tag.tagKey || tag.tagValue === '') return { error: 'blank' };
+    if (!tag.tagKey) return { error: 'blank' };
     if (tag.match === 'list_item' && tag.tagValue === undefined) {
       return { error: 'list_item_without_value' };
     }
@@ -200,21 +202,22 @@ export function resolveTagInput(input: {
 }
 
 /**
- * Resolves one trimmed tag entry: `*` under an exact lowercase primary feature key becomes key
- * existence (dropping `list_item`), while every other entry keeps its value and `list_item` mode
- * (`exact` stays implicit).
+ * Resolves one trimmed tag entry: an empty value becomes key existence (`tagValue` omitted, #156),
+ * `*` under an exact lowercase primary feature key becomes key existence (dropping `list_item`,
+ * #152), while every other entry keeps its value and `list_item` mode (`exact` stays implicit).
  */
 function resolveEntry(
   tagKey: string,
   tagValue: string | undefined,
   match: TagMatchMode | undefined,
 ): OverpassTagFilter {
-  if (tagValue === '*' && PRIMARY_FEATURE_KEYS.has(tagKey)) {
+  const value = tagValue || undefined;
+  if (value === '*' && PRIMARY_FEATURE_KEYS.has(tagKey)) {
     return { tagKey };
   }
   return {
     tagKey,
-    ...(tagValue !== undefined ? { tagValue } : {}),
+    ...(value !== undefined ? { tagValue: value } : {}),
     ...(match === 'list_item' ? { match } : {}),
   };
 }
@@ -240,7 +243,7 @@ export function invalidTagMessage(error: TagInputError): string {
     case 'neither':
       return 'Provide either amenity or tag_key; omit tag_value for a key-existence query.';
     case 'blank':
-      return 'Tag keys and supplied values must not be blank; omit a value to require key existence.';
+      return 'Filter keys must not be blank.';
     case 'duplicate_key':
       return 'Each tag key must be unique across the primary tag and filters after trimming.';
     case 'invalid_chars':

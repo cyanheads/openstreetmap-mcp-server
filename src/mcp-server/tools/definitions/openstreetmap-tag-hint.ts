@@ -1,9 +1,10 @@
 /**
  * @fileoverview Retry hints a resolved tag chain adds to `notice` on
  * openstreetmap_query_nearby and openstreetmap_query_bbox: the conventional spelling when a
- * primary feature key or its value was sent capitalized or spaced (#124), the key a stray
- * `amenity=<v>` belongs under (#84), and an empty-result explanation when a primary feature
- * key carries a joined value containing `,`, `|`, or `;` (#152).
+ * primary feature key or its value was sent capitalized or spaced (#124), the established tag
+ * for a stray or everyday-term `amenity=<v>` (#84, #162), an empty-result explanation when a
+ * primary feature key carries a joined value containing `,`, `|`, or `;` (#152), and an
+ * empty-result explanation when a non-primary key carries a literal `*` (#158).
  * @module mcp-server/tools/definitions/openstreetmap-tag-hint
  */
 
@@ -137,4 +138,47 @@ export function joinedValueHint(
       ? ` To match one item inside a semicolon-delimited tag, ${listParts.join(' or ')}.`
       : '';
   return `${subject} ${multi}${semi}`;
+}
+
+/**
+ * Empty-result hint when a non-primary tag (primary or `filters[]`) carries a literal `*`
+ * value (#158): explains that `*` was matched literally and tells the caller to omit the value
+ * (and `tag_value_match`/`match` when `list_item` was set) to match any value for that key.
+ * Skips keys whose conventional spelling is in {@link PRIMARY_FEATURE_KEYS} (such as
+ * `Amenity=*`), which draw {@link tagRetryHint} instead. Call only on confirmed-empty results.
+ */
+export function literalWildcardHint(resolved: ResolvedTag): string | undefined {
+  const { filters, ...primary } = resolved;
+  const matched = [primary, ...(filters ?? [])]
+    .map((tag, index) => ({ tag, isPrimary: index === 0 }))
+    .filter(
+      (entry): entry is { tag: OverpassTagFilter & { tagValue: '*' }; isPrimary: boolean } =>
+        entry.tag.tagValue === '*' && !PRIMARY_FEATURE_KEYS.has(conventional(entry.tag.tagKey)),
+    );
+  const first = matched[0];
+  if (!first) return;
+
+  if (matched.length === 1) {
+    const label = describeTagChain(first.tag);
+    if (first.tag.match === 'list_item') {
+      const fields = first.isPrimary
+        ? 'tag_value and tag_value_match'
+        : 'value and match on that filter';
+      return `${label} was matched as a literal "*"; omit ${fields} to match any ${first.tag.tagKey}.`;
+    }
+    return `${label} was matched as a literal "*"; omit the value to match any ${first.tag.tagKey}.`;
+  }
+
+  const labels = matched.map(({ tag }) => describeTagChain(tag)).join(', ');
+  const listFields = [
+    ...(matched.some((entry) => entry.isPrimary && entry.tag.match === 'list_item')
+      ? ['tag_value_match']
+      : []),
+    ...(matched.some((entry) => !entry.isPrimary && entry.tag.match === 'list_item')
+      ? ['match']
+      : []),
+  ];
+  const dropList =
+    listFields.length > 0 ? ` Also omit ${listFields.join(' and ')} where list_item was set.` : '';
+  return `${labels} were each matched as a literal "*"; omit their values to match any value for those keys.${dropList}`;
 }
