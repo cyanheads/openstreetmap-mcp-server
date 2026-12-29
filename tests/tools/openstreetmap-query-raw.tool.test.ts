@@ -22,6 +22,7 @@ import {
   OverpassService,
 } from '@/services/overpass/overpass-service.js';
 import type { OverpassElement, OverpassResponse } from '@/services/overpass/types.js';
+import { contentText as textOf } from '../helpers/content.js';
 import {
   type ContractError,
   captureThrown,
@@ -98,10 +99,6 @@ const OVERPASS_400_XHTML_BODY = `${[
  */
 const NON_OVERPASS_400_BODY =
   '<html><head><title>400 Bad Request</title></head><body><center><h1>400 Bad Request</h1></center><hr><center>nginx</center></body></html>';
-
-/** The `content[]` text a client reads. */
-const textOf = (content: unknown) =>
-  (content as { type: string; text?: string }[]).map((block) => block.text ?? '').join('\n');
 
 /** Overpass states the cause of a 5xx in the same `Error:` shape as a 400. */
 const OVERPASS_504_BODY = [
@@ -251,6 +248,44 @@ describe('openstreetmapQueryRaw', () => {
       expect(err.text).toContain(`Recovery: ${contractHint}`);
       expect(mockQuery).not.toHaveBeenCalled();
     });
+
+    it.each(['1600 Pennsylvania Ave NW, Washington DC', 'Space Needle, Seattle'])(
+      'preflight: sends plain place name or address %j to openstreetmap_search_places (#159)',
+      async (query) => {
+        const err = await wireError(openstreetmapQueryRaw, { query }, { tenantId: 'test' });
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data.reason).toBe('query_error');
+        expect(err.message).toContain('openstreetmap_search_places');
+        expect(err.message).not.toContain('Query is missing [out:json]');
+        expect(err.data.recovery?.hint).toContain('openstreetmap_search_places');
+        expect(err.data.recovery?.hint).toContain('query');
+        expect(err.text).toContain('openstreetmap_search_places');
+        expect(mockQuery).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { label: 'empty string', query: '' },
+      { label: 'whitespace only', query: '   ' },
+      { label: 'QL with parens and semicolon missing [out:json]', query: 'node(1);out;' },
+      { label: 'QL with bracket missing [out:json]', query: 'node["amenity"="cafe"]' },
+      { label: 'text containing semicolon', query: 'foo;bar' },
+      { label: 'text containing parenthesis', query: 'Seattle (WA)' },
+    ])(
+      'preflight: keeps the [out:json] error and declared recovery hint for $label (#159)',
+      async ({ query }) => {
+        const err = await wireError(openstreetmapQueryRaw, { query }, { tenantId: 'test' });
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.data.reason).toBe('query_error');
+        expect(err.message).toContain('Query is missing [out:json]');
+        const contractHint = openstreetmapQueryRaw.errors?.find(
+          (entry) => entry.reason === 'query_error',
+        )?.recovery;
+        expect(err.data.recovery?.hint).toBe(contractHint);
+        expect(err.data.recovery?.hint).not.toContain('openstreetmap_search_places');
+        expect(mockQuery).not.toHaveBeenCalled();
+      },
+    );
 
     it('propagates plain service errors without remapping', async () => {
       mockQuery.mockRejectedValue(new Error('Overpass query timed out'));

@@ -4,6 +4,7 @@
  */
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import {
   createFetchMock,
@@ -13,11 +14,14 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openstreetmapQueryBbox } from '@/mcp-server/tools/definitions/openstreetmap-query-bbox.tool.js';
 import { openstreetmapQueryNearby } from '@/mcp-server/tools/definitions/openstreetmap-query-nearby.tool.js';
+import { openstreetmapSearchPlaces } from '@/mcp-server/tools/definitions/openstreetmap-search-places.tool.js';
+import { initNominatimService } from '@/services/nominatim/nominatim-service.js';
 import { initOverpassService } from '@/services/overpass/overpass-service.js';
 import type { OverpassElement } from '@/services/overpass/types.js';
 import { markdownText, quotedNotice } from '../helpers/markdown.js';
 
 const ENDPOINT = 'https://overpass.example/api/interpreter';
+const NOMINATIM_ENDPOINT = 'https://nominatim.example';
 /** How the response names `ENDPOINT` on both surfaces (#91). */
 const ENDPOINT_ORIGIN = 'https://overpass.example';
 const ATTRIBUTION = 'Data © OpenStreetMap contributors, ODbL 1.0';
@@ -26,6 +30,7 @@ vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
     overpassBaseUrl: ENDPOINT,
     overpassMaxConcurrency: 2,
+    nominatimBaseUrl: NOMINATIM_ENDPOINT,
     nominatimUserAgent: 'openstreetmap-mcp-server/test',
   }),
 }));
@@ -97,6 +102,12 @@ function textOf(result: Awaited<ReturnType<typeof runToolContract>>): string {
 
 for (const { definition, geo, query: queryFor } of cases) {
   describe(`${definition.name} filter contract`, () => {
+    const scope =
+      definition === openstreetmapQueryNearby ? 'within 1000m' : 'in the specified bounding box';
+    const relationCaveat =
+      definition === openstreetmapQueryNearby
+        ? ' A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.'
+        : '';
     let http: ReturnType<typeof createFetchMock>;
     let elements: OverpassElement[];
 
@@ -289,6 +300,19 @@ for (const { definition, geo, query: queryFor } of cases) {
         ql: String.raw`["name"~"(^|;) *\\* *(;|$)"]`,
         echo: 'name∋*',
       },
+      // #156: blank tag_value and filters[].value resolve to key existence.
+      { tag: { tag_key: 'shop', tag_value: '' }, ql: '["shop"]', echo: 'shop' },
+      { tag: { tag_key: 'shop', tag_value: ' \t ' }, ql: '["shop"]', echo: 'shop' },
+      {
+        tag: { amenity: 'cafe', filters: [{ key: 'name', value: '' }] },
+        ql: '["amenity"="cafe"]["name"]',
+        echo: 'amenity=cafe, name',
+      },
+      {
+        tag: { amenity: 'cafe', filters: [{ key: 'name', value: ' \t ' }] },
+        ql: '["amenity"="cafe"]["name"]',
+        echo: 'amenity=cafe, name',
+      },
       // #153: ()[]; in exact values, ()[] escaped in list_item values, and #152 + #153 combined.
       {
         tag: { tag_key: 'name', tag_value: 'HEYTEA (South Lake Union)' },
@@ -340,15 +364,23 @@ for (const { definition, geo, query: queryFor } of cases) {
     });
 
     it.each([
-      { tag_key: 'shop', tag_value: '' },
-      { tag_key: 'shop', tag_value: ' \t ' },
       { filters: [{ key: 'shop' }] },
       { amenity: 'cafe', tag_key: 'shop' },
       { amenity: 'cafe', tag_value: 'bakery' },
       { amenity: 'cafe', filters: [{ key: '' }] },
       { amenity: 'cafe', filters: [{ key: ' \t ' }] },
-      { amenity: 'cafe', filters: [{ key: 'name', value: '' }] },
-      { amenity: 'cafe', filters: [{ key: 'name', value: ' \t ' }] },
+      { amenity: 'cafe', filters: [{ key: '', value: '' }] },
+      { amenity: 'cafe', filters: [{ key: ' ', value: ' \t ' }] },
+      { tag_key: 'cuisine', tag_value: '', tag_value_match: 'list_item' as const },
+      { tag_key: 'cuisine', tag_value: ' \t ', tag_value_match: 'list_item' as const },
+      {
+        amenity: 'restaurant',
+        filters: [{ key: 'cuisine', value: '', match: 'list_item' as const }],
+      },
+      {
+        amenity: 'restaurant',
+        filters: [{ key: 'cuisine', value: ' \t ', match: 'list_item' as const }],
+      },
       { amenity: 'cafe', filters: [{ key: ' amenity ', value: 'cafe' }] },
       { tag_key: ' shop ', filters: [{ key: 'shop' }] },
       { amenity: 'cafe', filters: [{ key: 'name' }, { key: ' name ', value: 'Cafe' }] },
@@ -596,16 +628,10 @@ for (const { definition, geo, query: queryFor } of cases) {
     describe('amenity-stray hint (#84)', () => {
       const HINT =
         'In OpenStreetMap this category is tagged tourism=museum, not amenity=museum; retry with tag_key "tourism" and tag_value "museum".';
-      const scope =
-        definition === openstreetmapQueryNearby ? 'within 1000m' : 'in the specified bounding box';
       const generic =
         definition === openstreetmapQueryNearby
           ? 'Try a larger radius_meters, a different tag, or verify the coordinates.'
           : 'Try a larger bbox, a different tag, or verify the coordinates.';
-      const relationCaveat =
-        definition === openstreetmapQueryNearby
-          ? ' A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.'
-          : '';
 
       it.each([{ amenity: 'museum' }, { tag_key: 'amenity', tag_value: 'museum' }])(
         'replaces the generic advice on an empty page, on both surfaces: %j',
@@ -716,13 +742,6 @@ for (const { definition, geo, query: queryFor } of cases) {
      * contradictory `#124` whitespace respelling.
      */
     describe('joined-value empty-result notice (#152, #153)', () => {
-      const scope =
-        definition === openstreetmapQueryNearby ? 'within 1000m' : 'in the specified bounding box';
-      const relationCaveat =
-        definition === openstreetmapQueryNearby
-          ? ' A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.'
-          : '';
-
       it.each([
         {
           label: 'comma-joined amenity shortcut',
@@ -797,5 +816,351 @@ for (const { definition, geo, query: queryFor } of cases) {
         });
       }
     });
+
+    /**
+     * #156: exact "" on optional enum fields is treated as unset by mcp-ts-core 0.13.29
+     * (`blank_as_absent`), while whitespace (" ") remains `invalid_arguments`.
+     */
+    describe('blank optional enum fields (#156)', () => {
+      it('accepts tag_value_match: "" and filters[].match: "" as omitted', async () => {
+        const res1 = await runToolContract(definition, {
+          ...geo,
+          tag_key: 'shop',
+          tag_value: '',
+          tag_value_match: '',
+        } as never);
+        expect(res1.isError).not.toBe(true);
+        expect(res1.structuredContent).toMatchObject({ effectiveTag: 'shop', totalFound: 1 });
+
+        const res2 = await runToolContract(definition, {
+          ...geo,
+          amenity: 'restaurant',
+          filters: [{ key: 'cuisine', value: 'italian', match: '' }],
+        } as never);
+        expect(res2.isError).not.toBe(true);
+        expect(res2.structuredContent).toMatchObject({
+          effectiveTag: 'amenity=restaurant, cuisine=italian',
+          totalFound: 1,
+        });
+      });
+
+      it('rejects whitespace " " on tag_value_match and filters[].match as invalid_arguments', async () => {
+        for (const tag of [
+          { tag_key: 'shop', tag_value: 'bakery', tag_value_match: ' ' },
+          { amenity: 'restaurant', filters: [{ key: 'cuisine', value: 'italian', match: ' ' }] },
+        ]) {
+          const res = await runToolContract(definition, { ...geo, ...tag } as never);
+          expect(res.isError).toBe(true);
+          expect(res.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.InvalidParams,
+              data: { reason: 'invalid_arguments' },
+            },
+          });
+        }
+        expect(http.calls).toHaveLength(0);
+      });
+
+      if (definition === openstreetmapQueryBbox) {
+        it('accepts sort_by.order: "" (defaulting to desc) and rejects " " as invalid_arguments', async () => {
+          elements = [
+            { type: 'node', id: 1, lat: 47.6, lon: -122.3, tags: { natural: 'peak', ele: '500' } },
+            { type: 'node', id: 2, lat: 47.6, lon: -122.3, tags: { natural: 'peak', ele: '1200' } },
+          ];
+          const accepted = await runToolContract(openstreetmapQueryBbox, {
+            ...geo,
+            tag_key: 'natural',
+            tag_value: 'peak',
+            sort_by: { key: 'ele', order: '' },
+          } as never);
+          expect(accepted.isError).not.toBe(true);
+          expect(
+            (accepted.structuredContent as { elements: { osm_id: number }[] }).elements.map(
+              (el) => el.osm_id,
+            ),
+          ).toEqual([2, 1]);
+
+          const rejected = await runToolContract(openstreetmapQueryBbox, {
+            ...geo,
+            tag_key: 'natural',
+            tag_value: 'peak',
+            sort_by: { key: 'ele', order: ' ' },
+          } as never);
+          expect(rejected.isError).toBe(true);
+          expect(rejected.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.InvalidParams,
+              data: { reason: 'invalid_arguments' },
+            },
+          });
+        });
+      }
+    });
+
+    /**
+     * #158: confirmed-empty non-primary literal `*` emits an explanation while keeping QL
+     * unchanged and escaping both `*` cleanly on `content[]`.
+     */
+    describe('literal-wildcard empty-result notice (#158)', () => {
+      it.each([
+        {
+          label: 'filter exact cuisine=*',
+          tag: { amenity: 'restaurant', filters: [{ key: 'cuisine', value: '*' }] },
+          echo: 'amenity=restaurant, cuisine=*',
+          ql: '["amenity"="restaurant"]["cuisine"="*"]',
+          expected: 'cuisine=* was matched as a literal "*"; omit the value to match any cuisine.',
+        },
+        {
+          label: 'filter padded cuisine=" * "',
+          tag: { amenity: 'restaurant', filters: [{ key: 'cuisine', value: ' * ' }] },
+          echo: 'amenity=restaurant, cuisine=*',
+          ql: '["amenity"="restaurant"]["cuisine"="*"]',
+          expected: 'cuisine=* was matched as a literal "*"; omit the value to match any cuisine.',
+        },
+        {
+          label: 'primary exact cuisine=*',
+          tag: { tag_key: 'cuisine', tag_value: '*' },
+          echo: 'cuisine=*',
+          ql: '["cuisine"="*"]',
+          expected: 'cuisine=* was matched as a literal "*"; omit the value to match any cuisine.',
+        },
+        {
+          label: 'primary list_item cuisine∋*',
+          tag: { tag_key: 'cuisine', tag_value: '*', tag_value_match: 'list_item' as const },
+          echo: 'cuisine∋*',
+          ql: String.raw`["cuisine"~"(^|;) *\\* *(;|$)"]`,
+          expected:
+            'cuisine∋* was matched as a literal "*"; omit tag_value and tag_value_match to match any cuisine.',
+        },
+        {
+          label: 'filter list_item cuisine∋*',
+          tag: {
+            amenity: 'restaurant',
+            filters: [{ key: 'cuisine', value: '*', match: 'list_item' as const }],
+          },
+          echo: 'amenity=restaurant, cuisine∋*',
+          ql: String.raw`["amenity"="restaurant"]["cuisine"~"(^|;) *\\* *(;|$)"]`,
+          expected:
+            'cuisine∋* was matched as a literal "*"; omit value and match on that filter to match any cuisine.',
+        },
+        {
+          label: 'multiple non-primary literal * entries',
+          tag: {
+            amenity: 'restaurant',
+            filters: [
+              { key: 'cuisine', value: '*' },
+              { key: 'wheelchair', value: '*' },
+            ],
+          },
+          echo: 'amenity=restaurant, cuisine=*, wheelchair=*',
+          ql: '["amenity"="restaurant"]["cuisine"="*"]["wheelchair"="*"]',
+          expected:
+            'cuisine=*, wheelchair=* were each matched as a literal "*"; omit their values to match any value for those keys.',
+        },
+        {
+          label: 'multiple entries with filter list_item',
+          tag: {
+            amenity: 'restaurant',
+            filters: [
+              { key: 'cuisine', value: '*', match: 'list_item' as const },
+              { key: 'wheelchair', value: '*' },
+            ],
+          },
+          echo: 'amenity=restaurant, cuisine∋*, wheelchair=*',
+          ql: String.raw`["amenity"="restaurant"]["cuisine"~"(^|;) *\\* *(;|$)"]["wheelchair"="*"]`,
+          expected:
+            'cuisine∋*, wheelchair=* were each matched as a literal "*"; omit their values to match any value for those keys. Also omit match where list_item was set.',
+        },
+      ])(
+        'explains $label on confirmed-empty on both surfaces',
+        async ({ tag, echo, ql, expected }) => {
+          elements = [];
+          const result = await runToolContract(definition, { ...geo, ...tag });
+          const notice = `No ${echo} features found ${scope}. ${expected}${relationCaveat}`;
+          expect(result.isError).not.toBe(true);
+          expect(result.structuredContent).toMatchObject({ elements: [], totalFound: 0, notice });
+          expect(quotedNotice(textOf(result))).toBe(notice);
+          expect((await sentQueries())[0]).toBe(queryFor(ql).join('\n'));
+        },
+      );
+
+      it('emits tagRetryHint only for Amenity=* without a contradictory literal-* hint', async () => {
+        elements = [];
+        const result = await runToolContract(definition, {
+          ...geo,
+          tag_key: 'Amenity',
+          tag_value: '*',
+        });
+        const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+        expect(notice).toContain('retry with amenity=*');
+        expect(notice).not.toContain('matched as a literal "*"');
+        expect(quotedNotice(textOf(result))).toBe(notice);
+      });
+
+      it('omits literalWildcardHint on matches and past-end pages', async () => {
+        const matched = await runToolContract(definition, {
+          ...geo,
+          amenity: 'restaurant',
+          filters: [{ key: 'cuisine', value: '*' }],
+        });
+        expect(matched.structuredContent).not.toHaveProperty('notice');
+
+        const past = await runToolContract(definition, {
+          ...geo,
+          amenity: 'restaurant',
+          filters: [{ key: 'cuisine', value: '*' }],
+          offset: 5,
+        });
+        expect((past.structuredContent as { notice?: string }).notice).not.toContain(
+          'matched as a literal "*"',
+        );
+      });
+
+      if (definition === openstreetmapQueryBbox) {
+        it('keeps the unresolved-boundary notice instead of emitting literalWildcardHint', async () => {
+          elements = [{ type: 'count', id: 0, tags: { total: '0' } } as unknown as OverpassElement];
+          const result = await runToolContract(openstreetmapQueryBbox, {
+            within: 'R999999999',
+            amenity: 'restaurant',
+            filters: [{ key: 'cuisine', value: '*' }],
+          });
+          const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+          expect(notice).toContain('Boundary R999999999 did not resolve to an Overpass area');
+          expect(notice).not.toContain('matched as a literal "*"');
+        });
+      }
+    });
+
+    /**
+     * #162: everyday words sent as `amenity` (including `movie_theatre` fold-in) follow #84's
+     * all-page behavior, #124 precedence, and never fire on `filters[]` or unresolved `within`.
+     */
+    describe('everyday-term amenity hint (#162)', () => {
+      it.each([
+        {
+          label: 'gas_station',
+          tag: { amenity: 'gas_station' },
+          ql: '["amenity"="gas_station"]',
+          echo: 'amenity=gas_station',
+          hint: 'In OpenStreetMap this category is tagged amenity=fuel, not amenity=gas_station; retry with tag_key "amenity" and tag_value "fuel".',
+        },
+        {
+          label: 'spaced Gas Station',
+          tag: { amenity: 'Gas Station' },
+          ql: '["amenity"="Gas Station"]',
+          echo: 'amenity=Gas Station',
+          hint: 'In OpenStreetMap this category is tagged amenity=fuel, not amenity=Gas Station; retry with tag_key "amenity" and tag_value "fuel".',
+        },
+        {
+          label: 'capitalized key with Gas Station',
+          tag: { tag_key: 'Amenity', tag_value: 'Gas Station' },
+          ql: '["Amenity"="Gas Station"]',
+          echo: 'Amenity=Gas Station',
+          hint: 'In OpenStreetMap this category is tagged amenity=fuel, not Amenity=Gas Station; retry with tag_key "amenity" and tag_value "fuel".',
+        },
+        {
+          label: 'British movie_theatre',
+          tag: { amenity: 'movie_theatre' },
+          ql: '["amenity"="movie_theatre"]',
+          echo: 'amenity=movie_theatre',
+          hint: 'In OpenStreetMap this category is tagged amenity=cinema, not amenity=movie_theatre; retry with tag_key "amenity" and tag_value "cinema".',
+        },
+      ])(
+        'emits hint on empty and non-empty pages for $label with unchanged QL',
+        async ({ tag, ql, echo, hint }) => {
+          elements = [];
+          const empty = await runToolContract(definition, { ...geo, ...tag });
+          const expectedEmpty = `No ${echo} features found ${scope}. ${hint}${relationCaveat}`;
+          expect(empty.structuredContent).toMatchObject({ elements: [], notice: expectedEmpty });
+          expect(quotedNotice(textOf(empty))).toBe(expectedEmpty);
+          expect((await sentQueries())[0]).toBe(queryFor(ql).join('\n'));
+
+          elements = [{ type: 'node', id: 9, lat: 47.6, lon: -122.3, tags: { name: 'Shell' } }];
+          const matched = await runToolContract(definition, { ...geo, ...tag });
+          expect(matched.structuredContent).toMatchObject({ totalFound: 1, notice: hint });
+          expect(quotedNotice(textOf(matched))).toBe(hint);
+        },
+      );
+
+      it('composes #156 + #158 + #162 cleanly on confirmed-empty', async () => {
+        elements = [];
+        const result = await runToolContract(definition, {
+          ...geo,
+          amenity: 'Gas Station',
+          tag_value: '',
+          tag_value_match: '',
+          filters: [
+            { key: 'cuisine', value: '*' },
+            { key: 'website', value: ' ' },
+          ],
+        } as never);
+        const expected = `No amenity=Gas Station, cuisine=*, website features found ${scope}. In OpenStreetMap this category is tagged amenity=fuel, not amenity=Gas Station; retry with tag_key "amenity" and tag_value "fuel". cuisine=* was matched as a literal "*"; omit the value to match any cuisine.${relationCaveat}`;
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          effectiveTag: 'amenity=Gas Station, cuisine=*, website',
+          notice: expected,
+        });
+        expect(quotedNotice(textOf(result))).toBe(expected);
+      });
+    });
   });
 }
+
+describe('openstreetmap_search_places blank featureType contract (#156)', () => {
+  let http: ReturnType<typeof createFetchMock>;
+
+  beforeEach(() => {
+    initNominatimService({} as AppConfig, {} as StorageService);
+    http = createFetchMock([
+      {
+        method: 'GET',
+        match: (request) => request.url.startsWith(`${NOMINATIM_ENDPOINT}/search`),
+        respond: () =>
+          Response.json([
+            {
+              place_id: 101,
+              osm_type: 'relation',
+              osm_id: 237385,
+              lat: '47.6038321',
+              lon: '-122.330062',
+              display_name: 'Seattle, King County, Washington, United States',
+              name: 'Seattle',
+              category: 'boundary',
+              type: 'administrative',
+              addresstype: 'city',
+            },
+          ]),
+      },
+    ]);
+    http.install();
+  });
+
+  afterEach(() => http.restore());
+
+  it('accepts featureType: "" via blank_as_absent without forwarding featureType upstream', async () => {
+    const result = await runToolContract(openstreetmapSearchPlaces, {
+      query: 'Seattle',
+      featureType: '',
+    } as never);
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ total: 1 });
+    expect(http.calls).toHaveLength(1);
+    const url = new URL(http.calls[0]!.request.url);
+    expect(url.searchParams.has('featureType')).toBe(false);
+  });
+
+  it('rejects whitespace featureType: " " as invalid_arguments before HTTP', async () => {
+    const result = await runToolContract(openstreetmapSearchPlaces, {
+      query: 'Seattle',
+      featureType: ' ',
+    } as never);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+});

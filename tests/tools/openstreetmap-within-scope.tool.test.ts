@@ -22,6 +22,7 @@ import { openstreetmapQueryRaw } from '@/mcp-server/tools/definitions/openstreet
 import { openstreetmapReverseGeocode } from '@/mcp-server/tools/definitions/openstreetmap-reverse-geocode.tool.js';
 import { openstreetmapSearchPlaces } from '@/mcp-server/tools/definitions/openstreetmap-search-places.tool.js';
 import { initOverpassService } from '@/services/overpass/overpass-service.js';
+import { contentText as textOf } from '../helpers/content.js';
 import { type WireError, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedCodeSpans, quotedNotice } from '../helpers/markdown.js';
 import { DICKS_FOLDED } from '../helpers/name-hint.js';
@@ -125,6 +126,15 @@ function resolvedWayBody(elements: unknown[]) {
 const SCOPE_PRINT =
   '.a convert scope ::id=id(),name=t["name"],boundary=t["boundary"],admin_level=t["admin_level"];out;';
 
+/** The crossing-feature suffix emitted when both ways and relations are searched (#160). */
+const MIXED_CROSSING_TAIL = [
+  'make area_crossing;',
+  'out;',
+  'rel.matched->.r;way.matched->.mw;way(r.r)->.rw;(.mw;.rw;)->.w;node(w.w)->.n;',
+  '(.n; - node.n(area.a);)->.o;way.w(bn.o)->.ow;(way.mw(bn.o);rel.r(bw.ow););',
+  'out ids;',
+];
+
 /**
  * A resolved boundary's sentinel and scope print, then `matches`. The scope elements below are
  * what `overpass-api.de` (Overpass API 0.7.62.11) printed for `rel(1453306)`, `way(13800188)`,
@@ -212,10 +222,6 @@ function boundedBody(print: unknown, total: '0' | '1', rest: unknown[] = []) {
 /** Seattle resolved and matched nothing. */
 const SEATTLE_EMPTY_BODY = boundedBody(SEATTLE_BOUNDS_PRINT, '1', [SEATTLE_SCOPE]);
 
-function textOf(content: { type: string; text?: string }[]): string {
-  return content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])).join('\n');
-}
-
 /**
  * The unresolved-boundary notice for `R999999999` over UNRESOLVED_BODY (#135): the causes, the
  * existence check alone on the middle line so it can be copied out whole, then how to read it.
@@ -265,6 +271,7 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
           'out center tags;',
           'rel.matched;',
           'out bb tags;',
+          ...MIXED_CROSSING_TAIL,
         ].join('\n'),
       );
     });
@@ -332,6 +339,7 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
           'out center tags;',
           'rel.matched;',
           'out bb tags;',
+          ...MIXED_CROSSING_TAIL,
         ].join('\n'),
       );
     });
@@ -1191,6 +1199,7 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
       'out center tags;',
       'rel.matched;',
       'out bb tags;',
+      ...MIXED_CROSSING_TAIL,
     ].join('\n');
 
     it.each([
@@ -1391,6 +1400,387 @@ describe('openstreetmap_query_bbox within scope (#71)', () => {
       const enrichment = getEnrichment(ctx) as Record<string, unknown>;
       expect(enrichment.effectiveArea).toBeUndefined();
       expect(enrichment.areasTimestamp).toBeUndefined();
+    });
+  });
+
+  /**
+   * #160: `within` matches any way or relation overlapping the boundary, even on a sliver.
+   * Crossing ways and relations carry `extends_outside: true` on both surfaces while staying in
+   * results; `notice` appends the whole-set crossing count when non-zero; nodes, contained
+   * features, and four-corner bbox queries omit `extends_outside`.
+   */
+  describe('crossing features marked extends_outside (#160)', () => {
+    const KING_COUNTY_SCOPE = {
+      type: 'scope',
+      id: 3601153346,
+      tags: { name: 'King County', boundary: 'administrative', admin_level: '6' },
+    };
+    const KING_COUNTY_CITIES_BODY = {
+      version: 0.6,
+      osm3s: {
+        timestamp_osm_base: '2026-12-20T10:00:00Z',
+        timestamp_areas_base: '2026-12-20T05:00:00Z',
+      },
+      elements: [
+        {
+          type: 'count',
+          id: 0,
+          tags: { nodes: '0', ways: '0', relations: '0', areas: '1', total: '1' },
+        },
+        KING_COUNTY_SCOPE,
+        {
+          type: 'relation',
+          id: 237385,
+          bounds: { minlat: 47.48, minlon: -122.46, maxlat: 47.73, maxlon: -122.22 },
+          tags: {
+            name: 'Seattle',
+            boundary: 'administrative',
+            admin_level: '8',
+            population: '737015',
+          },
+        },
+        {
+          type: 'relation',
+          id: 237360,
+          bounds: { minlat: 47.24, minlon: -122.28, maxlat: 47.36, maxlon: -122.14 },
+          tags: {
+            name: 'Auburn',
+            boundary: 'administrative',
+            admin_level: '8',
+            population: '87256',
+          },
+        },
+        {
+          type: 'relation',
+          id: 237388,
+          bounds: { minlat: 47.77, minlon: -122.29, maxlat: 47.8, maxlon: -122.25 },
+          tags: { name: 'Brier', boundary: 'administrative', admin_level: '8', population: '6560' },
+        },
+        { type: 'area_crossing', id: 1 },
+        { type: 'relation', id: 237360 },
+        { type: 'relation', id: 237388 },
+      ],
+    };
+
+    it('flags crossing relations on both surfaces, excludes trailing ids from totalFound, and appends crossing count to notice', async () => {
+      body = KING_COUNTY_CITIES_BODY;
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R1153346',
+        tag_key: 'boundary',
+        tag_value: 'administrative',
+        filters: [{ key: 'admin_level', value: '8' }],
+        element_types: ['relation'],
+        limit: 100,
+      });
+
+      expect(result.isError).not.toBe(true);
+      expect(http.calls).toHaveLength(1);
+      const structured = result.structuredContent as {
+        elements: Array<{ osm_id: number; name?: string; extends_outside?: boolean }>;
+        totalFound: number;
+        notice?: string;
+      };
+      expect(structured.totalFound).toBe(3);
+      expect(structured.elements).toHaveLength(3);
+      expect(structured.elements[0]).not.toHaveProperty('extends_outside');
+      expect(structured.elements[1]).toMatchObject({ osm_id: 237360, extends_outside: true });
+      expect(structured.elements[2]).toMatchObject({ osm_id: 237388, extends_outside: true });
+      expect(structured.notice).toContain('2 matched features extend outside R1153346');
+      expect(structured.notice).toContain('extends_outside: true');
+
+      const text = textOf(result.content);
+      expect(text).toContain(
+        '## Seattle\n**OSM:** R237385\n**Coordinates:** 47.605, -122.34\n**Tags:',
+      );
+      expect(text).toContain(
+        '## Auburn\n**OSM:** R237360\n**Coordinates:** 47.3, -122.21\n**Extends outside:** yes',
+      );
+      expect(text).toContain(
+        '## Brier\n**OSM:** R237388\n**Coordinates:** 47.785, -122.27\n**Extends outside:** yes',
+      );
+      expect(markdownText(text)).toContain('2 matched features extend outside R1153346');
+    });
+
+    it('omits extends_outside and crossing notice when every match is contained (including W closed-way self-matches)', async () => {
+      body = {
+        ...namedBoundaryBody('way', VOLUNTEER_PARK_SCOPE, [
+          {
+            type: 'way',
+            id: 13800188,
+            center: { lat: 47.63, lon: -122.315 },
+            tags: { leisure: 'park', name: 'Volunteer Park' },
+          },
+          { type: 'area_crossing', id: 1 },
+        ]),
+      };
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'W13800188',
+        tag_key: 'leisure',
+        tag_value: 'park',
+        element_types: ['way'],
+      });
+      const structured = result.structuredContent as {
+        elements: Array<Record<string, unknown>>;
+        totalFound: number;
+        notice?: string;
+      };
+      expect(structured.totalFound).toBe(1);
+      expect(structured.elements[0]).not.toHaveProperty('extends_outside');
+      expect(structured.notice).toBeUndefined();
+      expect(textOf(result.content)).not.toContain('Extends outside');
+    });
+
+    it('preserves extends_outside and whole-set crossing count across sort_by, paging, tag_keys, and cache hits', async () => {
+      body = KING_COUNTY_CITIES_BODY;
+      const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapQueryBbox.errors });
+
+      // Page 1 holds only Seattle (highest population, contained); whole-set crossing count is still 2.
+      const page1 = await openstreetmapQueryBbox.handler(
+        openstreetmapQueryBbox.input.parse({
+          within: 'R1153346',
+          tag_key: 'boundary',
+          tag_value: 'administrative',
+          filters: [{ key: 'admin_level', value: '8' }],
+          element_types: ['relation'],
+          sort_by: { key: 'population', order: 'desc' },
+          tag_keys: ['name'],
+          limit: 1,
+          offset: 0,
+        }),
+        ctx,
+      );
+      expect(page1.elements).toHaveLength(1);
+      expect(page1.elements[0]?.name).toBe('Seattle');
+      expect(page1.elements[0]).not.toHaveProperty('extends_outside');
+      expect(getEnrichment(ctx).notice).toContain('2 matched features extend outside R1153346');
+
+      // Page 2 comes from cache (still 1 HTTP call!) and carries extends_outside: true on Auburn.
+      const ctx2 = createMockContext({
+        tenantId: 'test',
+        errors: openstreetmapQueryBbox.errors,
+      });
+      Object.assign(ctx2, { state: ctx.state });
+      const page2 = await openstreetmapQueryBbox.handler(
+        openstreetmapQueryBbox.input.parse({
+          within: 'R1153346',
+          tag_key: 'boundary',
+          tag_value: 'administrative',
+          filters: [{ key: 'admin_level', value: '8' }],
+          element_types: ['relation'],
+          sort_by: { key: 'population', order: 'desc' },
+          tag_keys: ['name'],
+          limit: 1,
+          offset: 1,
+        }),
+        ctx2,
+      );
+      expect(http.calls).toHaveLength(1);
+      expect(page2.elements[0]).toMatchObject({
+        osm_id: 237360,
+        name: 'Auburn',
+        extends_outside: true,
+        tags: { name: 'Auburn' },
+      });
+      expect(getEnrichment(ctx2).notice).toContain('2 matched features extend outside R1153346');
+    });
+
+    it('composes crossing notice with tag hints and past-the-end paging notices (including singular count)', async () => {
+      body = {
+        ...namedBoundaryBody('relation', KING_COUNTY_SCOPE, [
+          {
+            type: 'way',
+            id: 500,
+            center: { lat: 47.7, lon: -122.2 },
+            tags: { amenity: 'museum', name: 'Edge Museum' },
+          },
+          { type: 'area_crossing', id: 1 },
+          { type: 'way', id: 500 },
+        ]),
+      };
+
+      const withTagHint = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R1153346',
+        amenity: 'museum',
+        element_types: ['way'],
+      });
+      const tagNotice = (withTagHint.structuredContent as { notice?: string }).notice ?? '';
+      expect(tagNotice).toContain('tourism=museum');
+      expect(tagNotice).toContain('1 matched feature extends outside R1153346');
+
+      const pastEnd = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R1153346',
+        amenity: 'museum',
+        element_types: ['way'],
+        offset: 5,
+      });
+      const pastNotice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+      expect(pastNotice).toContain('Offset 5 is past the end');
+      expect(pastNotice).toContain('tourism=museum');
+      expect(pastNotice).toContain('1 matched feature extends outside R1153346');
+    });
+
+    it('combines within (#160) with include_edit_info: true (#166), stripping extras and preserving both surfaces', async () => {
+      body = {
+        version: 0.6,
+        osm3s: {
+          timestamp_osm_base: '2026-12-20T10:00:00Z',
+          timestamp_areas_base: '2026-12-20T05:00:00Z',
+        },
+        elements: [
+          {
+            type: 'count',
+            id: 0,
+            tags: { nodes: '0', ways: '0', relations: '0', areas: '1', total: '1' },
+          },
+          KING_COUNTY_SCOPE,
+          {
+            type: 'relation',
+            id: 237360,
+            bounds: { minlat: 47.24, minlon: -122.28, maxlat: 47.36, maxlon: -122.14 },
+            timestamp: '2024-05-10T12:34:56Z',
+            version: 18,
+            changeset: 151000001,
+            user: 'secret_mapper',
+            uid: 4242,
+            members: [{ type: 'way', ref: 1, role: 'outer' }],
+            tags: { name: 'Auburn', boundary: 'administrative', admin_level: '8' },
+          },
+          { type: 'area_crossing', id: 1 },
+          { type: 'relation', id: 237360 },
+        ],
+      };
+
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R1153346',
+        tag_key: 'boundary',
+        tag_value: 'administrative',
+        filters: [{ key: 'admin_level', value: '8' }],
+        element_types: ['relation'],
+        include_edit_info: true,
+      });
+
+      const ql = await sentQl();
+      expect(ql).toContain('out bb meta;');
+      expect(ql).toContain('make area_crossing;\nout;');
+      expect(ql.endsWith('\nout ids;')).toBe(true);
+
+      const structured = result.structuredContent as {
+        elements: Array<Record<string, unknown>>;
+        totalFound: number;
+        notice?: string;
+      };
+      expect(structured.totalFound).toBe(1);
+      expect(structured.elements[0]).toMatchObject({
+        osm_type: 'relation',
+        osm_id: 237360,
+        extends_outside: true,
+        last_edited: '2024-05-10T12:34:56Z',
+        version: 18,
+        changeset: 151000001,
+      });
+      expect(structured.elements[0]).not.toHaveProperty('user');
+      expect(structured.elements[0]).not.toHaveProperty('uid');
+      expect(structured.elements[0]).not.toHaveProperty('members');
+
+      const text = textOf(result.content);
+      expect(text).toContain('**Extends outside:** yes');
+      expect(text).toContain('**Last edited:** 2024-05-10T12:34:56Z');
+      expect(text).toContain('**Version:** 18');
+      expect(text).toContain('**Changeset:** 151000001');
+      expect(text).not.toContain('secret_mapper');
+    });
+
+    it('handles mixed nodes, ways, and relations under within and never flags nodes', async () => {
+      body = namedBoundaryBody('relation', KING_COUNTY_SCOPE, [
+        {
+          type: 'node',
+          id: 11,
+          lat: 47.6,
+          lon: -122.3,
+          tags: { leisure: 'park', name: 'Node Park' },
+        },
+        {
+          type: 'way',
+          id: 22,
+          center: { lat: 47.61, lon: -122.31 },
+          tags: { leisure: 'park', name: 'Contained Way Park' },
+        },
+        {
+          type: 'way',
+          id: 33,
+          center: { lat: 47.78, lon: -122.28 },
+          tags: { leisure: 'park', name: 'Crossing Way Park' },
+        },
+        {
+          type: 'relation',
+          id: 44,
+          bounds: { minlat: 47.2, minlon: -122.3, maxlat: 47.3, maxlon: -122.1 },
+          tags: { leisure: 'park', name: 'Crossing Rel Park' },
+        },
+        { type: 'area_crossing', id: 1 },
+        { type: 'way', id: 33 },
+        { type: 'relation', id: 44 },
+      ]);
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R1153346',
+        tag_key: 'leisure',
+        tag_value: 'park',
+      });
+      const structured = result.structuredContent as {
+        elements: Array<{ osm_type: string; osm_id: number; extends_outside?: boolean }>;
+        totalFound: number;
+        notice?: string;
+      };
+      expect(structured.totalFound).toBe(4);
+      expect(structured.elements.map((e) => [e.osm_type, e.osm_id, e.extends_outside])).toEqual([
+        ['node', 11, undefined],
+        ['way', 22, undefined],
+        ['way', 33, true],
+        ['relation', 44, true],
+      ]);
+      expect(structured.notice).toContain('2 matched features extend outside R1153346');
+    });
+
+    it('keeps unresolved within unresolved even when area_crossing sentinel is present', async () => {
+      body = {
+        ...UNRESOLVED_BODY,
+        elements: [...UNRESOLVED_BODY.elements, { type: 'area_crossing', id: 1 }],
+      };
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R999999999',
+        amenity: 'cafe',
+      });
+      const structured = result.structuredContent as {
+        elements: unknown[];
+        totalFound: number;
+        effectiveArea: string;
+        notice: string;
+      };
+      expect(structured.totalFound).toBe(0);
+      expect(structured.elements).toEqual([]);
+      expect(structured.effectiveArea).toBe('R999999999 → no Overpass area');
+      expect(structured.notice).toContain('did not resolve to an Overpass area');
+      expect(structured.notice).not.toContain('extends_outside');
+    });
+
+    it('keeps printBounds exact-name empty notice working alongside area_crossing sentinel', async () => {
+      body = boundedBody(SEATTLE_BOUNDS_PRINT, '1', [
+        SEATTLE_SCOPE,
+        { type: 'area_crossing', id: 1 },
+      ]);
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        within: 'R237385',
+        amenity: 'fast_food',
+        filters: [{ key: 'name', value: "Dick's Drive-In" }],
+      });
+      const structured = result.structuredContent as {
+        totalFound: number;
+        notice: string;
+      };
+      expect(structured.totalFound).toBe(0);
+      expect(structured.notice).toContain('openstreetmap_search_places');
+      expect(structured.notice).toContain('openstreetmap_query_raw');
+      expect(structured.notice).not.toContain('extends_outside');
     });
   });
 });

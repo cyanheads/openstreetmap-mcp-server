@@ -308,7 +308,7 @@ describe('isTransientOverpassError', () => {
     it('returns true for HTTP 429 carrying a Retry-After hint, so withRetry honors the wait', () => {
       const err = new McpError(JsonRpcErrorCode.RateLimited, 'Fetch failed. Status: 429', {
         status: 429,
-        retryAfter: '5',
+        retryAfter: 5,
         errorSource: 'FetchHttpError',
       });
       expect(isTransientOverpassError(err)).toBe(true);
@@ -703,7 +703,7 @@ describe('OverpassService HTTP error body capture (#45)', () => {
       status: 429,
       statusText: 'Too Many Requests',
       body: 'slow down',
-      retryAfter: '7',
+      retryAfter: 7,
       statusCode: 429,
       responseBody: 'slow down',
       operation: 'overpass.query',
@@ -5216,7 +5216,7 @@ describe('OverpassService call budget exhaustion', () => {
     const err = await runError('[out:json];node(1);out;');
 
     expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(err.data).toMatchObject({ status: 429, retryAfter: '29' });
+    expect(err.data).toMatchObject({ status: 429, retryAfter: 29 });
     expect(submittedTo()).toEqual([DEFAULT_ENDPOINT, MIRROR]);
   });
 });
@@ -5681,7 +5681,7 @@ describe('OverpassService upstream text quoting a keyed endpoint (#94)', () => {
       statusText: 'Busy …',
       body: '<p><strong>Error</strong>: runtime error: overloaded at …?…</p>',
       responseBody: '<p><strong>Error</strong>: runtime error: overloaded at …?…</p>',
-      retryAfter: '1',
+      retryAfter: 1,
       url: KEYED_ORIGIN,
       retryAttempts: 4,
     });
@@ -7521,5 +7521,259 @@ describe('OverpassService containment arm (#113)', () => {
         'Overpass endpoint refused the area lookup; re-running without the containment arm',
       );
     });
+  });
+});
+
+/**
+ * #166: `include_edit_info` asks Overpass for `out center meta;` / `out bb meta;`, which also
+ * carries `nodes`, `members`, `user`, and `uid`. Convenience calls opt into stripping those four
+ * keys after ranking and before caching, with cache and in-flight keys partitioned from raw
+ * queries and `CACHE_MAX_BYTES` evaluated against the post-strip size.
+ */
+describe('OverpassService stripEditExtras (#166)', () => {
+  const QL = '[out:json];way["leisure"="park"](45.45,-122.75,45.58,-122.55);out center meta;';
+  const POINT = { lat: 45.5, lon: -122.65 };
+  const META_BODY = {
+    version: 0.6,
+    osm3s: { timestamp_osm_base: '2026-12-20T00:00:00Z' },
+    elements: [
+      {
+        type: 'way',
+        id: 101,
+        center: { lat: 45.51, lon: -122.65 },
+        timestamp: '2023-11-23T11:28:19Z',
+        version: 2,
+        changeset: 144364939,
+        user: 'alice',
+        uid: 42,
+        nodes: [1, 2, 3, 4],
+        tags: { leisure: 'park', name: 'Laurelhurst Park' },
+      },
+      {
+        type: 'relation',
+        id: 202,
+        bounds: { minlat: 45.5, minlon: -122.7, maxlat: 45.52, maxlon: -122.6 },
+        timestamp: '2009-05-01T00:00:00Z',
+        version: 1,
+        changeset: 9001,
+        user: '',
+        uid: 0,
+        members: [{ type: 'way', ref: 101, role: 'outer' }],
+        tags: { leisure: 'park', name: 'Forest Park' },
+      },
+    ],
+  };
+
+  let service: OverpassService;
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    configState.overpassMaxConcurrency = 2;
+    configState.overpassBaseUrl = DEFAULT_ENDPOINT;
+    configState.overpassEndpoints = [DEFAULT_ENDPOINT];
+    service = new OverpassService({} as AppConfig, {} as StorageService);
+  });
+
+  function respondWith(body: object | string): void {
+    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    mockFetch.mockImplementation(async () => new Response(text, { status: 200 }));
+  }
+
+  it('strips nodes, members, user, and uid on convenience calls before caching, leaving raw calls untouched and isolated', async () => {
+    respondWith(META_BODY);
+    const store = new Map<string, unknown>();
+
+    const stripped = await service.query(QL, storeCaller(store), undefined, {
+      stripEditExtras: true,
+    });
+    const raw = await service.query(QL, storeCaller(store));
+
+    // Partitioned cache keys: stripped convenience call never serves raw query.
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(store.size).toBe(2);
+    const keys = [...store.keys()];
+    expect(keys.some((k) => /^overpass\/stripped\/[0-9a-f]{16}$/.test(k))).toBe(true);
+    expect(keys.some((k) => /^overpass\/[0-9a-f]{16}$/.test(k))).toBe(true);
+
+    for (const el of stripped.elements) {
+      expect(el).not.toHaveProperty('nodes');
+      expect(el).not.toHaveProperty('members');
+      expect(el).not.toHaveProperty('user');
+      expect(el).not.toHaveProperty('uid');
+    }
+    expect(stripped.elements[0]).toMatchObject({
+      type: 'way',
+      id: 101,
+      timestamp: '2023-11-23T11:28:19Z',
+      version: 2,
+      changeset: 144364939,
+    });
+    expect(stripped.elements[1]).toMatchObject({
+      type: 'relation',
+      id: 202,
+      timestamp: '2009-05-01T00:00:00Z',
+      version: 1,
+      changeset: 9001,
+    });
+
+    // Cached entry for stripped call is also stripped.
+    const cachedStripped = store.get(keys.find((k) => k.includes('/stripped/'))!) as OverpassResult;
+    for (const el of cachedStripped.elements) {
+      expect(el).not.toHaveProperty('nodes');
+      expect(el).not.toHaveProperty('members');
+      expect(el).not.toHaveProperty('user');
+      expect(el).not.toHaveProperty('uid');
+    }
+
+    // Raw query keeps every field intact.
+    expect(raw.elements[0]).toMatchObject({ nodes: [1, 2, 3, 4], user: 'alice', uid: 42 });
+    expect(raw.elements[1]).toMatchObject({
+      members: [{ type: 'way', ref: 101, role: 'outer' }],
+      user: '',
+      uid: 0,
+    });
+  });
+
+  it('keeps concurrent in-flight stripped and raw calls on separate submissions (#89)', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockFetch.mockImplementation(async () => {
+      await gate;
+      return new Response(JSON.stringify(META_BODY), { status: 200 });
+    });
+    const store = new Map<string, unknown>();
+    const pStripped = service.query(QL, storeCaller(store), undefined, { stripEditExtras: true });
+    const pRaw = service.query(QL, storeCaller(store));
+    release();
+    const [stripped, raw] = await Promise.all([pStripped, pRaw]);
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(stripped.elements[0]).not.toHaveProperty('nodes');
+    expect(raw.elements[0]).toMatchObject({ nodes: [1, 2, 3, 4], user: 'alice' });
+  });
+
+  it('strips after ranking and keeps ranked+stripped cache key isolated from ranked and raw, including center-only fallback', async () => {
+    const geomQl = '[out:json];geom-meta;';
+    const centerQl = '[out:json];center-meta;';
+    const pastCeiling = () =>
+      new Response('{"version":0.6,"elements":[]}', {
+        status: 200,
+        headers: { 'content-length': String(READ_CEILING + 1) },
+      });
+    mockFetch
+      .mockResolvedValueOnce(pastCeiling())
+      .mockResolvedValueOnce(new Response(JSON.stringify(META_BODY), { status: 200 }));
+
+    const store = new Map<string, unknown>();
+    const first = await service.query(
+      geomQl,
+      storeCaller(store),
+      { ...POINT, centerQuery: centerQl },
+      { stripEditExtras: true },
+    );
+    const again = await service.query(
+      geomQl,
+      storeCaller(store),
+      { ...POINT, centerQuery: centerQl },
+      { stripEditExtras: true },
+    );
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(first.rankedByCenter).toBe(true);
+    expect(first.elements[0]?.distanceMeters).toBeGreaterThan(0);
+    for (const el of first.elements) {
+      expect(el).not.toHaveProperty('nodes');
+      expect(el).not.toHaveProperty('members');
+      expect(el).not.toHaveProperty('user');
+      expect(el).not.toHaveProperty('uid');
+    }
+    expect(again).toEqual(first);
+    expect([...store.keys()].every((k) => k.startsWith('overpass/nearest/stripped/'))).toBe(true);
+  });
+
+  it('caches a stripped meta response whose raw wire bloat exceeded CACHE_MAX_BYTES', async () => {
+    const bloat = 'r'.repeat(CACHE_MAX_BYTES + 1024);
+    const bloatedMeta = JSON.stringify({
+      version: 0.6,
+      elements: [
+        {
+          type: 'relation',
+          id: 77,
+          bounds: { minlat: 45.5, minlon: -122.7, maxlat: 45.6, maxlon: -122.6 },
+          timestamp: '2024-01-01T00:00:00Z',
+          version: 3,
+          changeset: 100,
+          user: 'alice',
+          uid: 1,
+          members: [{ type: 'way', ref: 1, role: bloat }],
+          tags: { leisure: 'park', name: 'Big Relation' },
+        },
+      ],
+    });
+    expect(Buffer.byteLength(bloatedMeta, 'utf8')).toBeGreaterThan(CACHE_MAX_BYTES);
+    respondWith(bloatedMeta);
+
+    const store = new Map<string, unknown>();
+    await service.query(QL, storeCaller(store), undefined, { stripEditExtras: true });
+    await service.query(QL, storeCaller(store), undefined, { stripEditExtras: true });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(store.size).toBe(1);
+  });
+
+  it('still skips cache for an unstripped raw meta response above CACHE_MAX_BYTES', async () => {
+    const bloat = 'r'.repeat(CACHE_MAX_BYTES + 1024);
+    const bloatedMeta = JSON.stringify({
+      version: 0.6,
+      elements: [
+        {
+          type: 'relation',
+          id: 77,
+          bounds: { minlat: 45.5, minlon: -122.7, maxlat: 45.6, maxlon: -122.6 },
+          timestamp: '2024-01-01T00:00:00Z',
+          version: 3,
+          changeset: 100,
+          user: 'alice',
+          uid: 1,
+          members: [{ type: 'way', ref: 1, role: bloat }],
+          tags: { leisure: 'park', name: 'Big Relation' },
+        },
+      ],
+    });
+    respondWith(bloatedMeta);
+
+    const rawStore = new Map<string, unknown>();
+    await service.query(QL, storeCaller(rawStore));
+    await service.query(QL, storeCaller(rawStore));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(rawStore.size).toBe(0);
+  });
+
+  it('still skips cache when stripped tags alone remain above CACHE_MAX_BYTES', async () => {
+    const giantTags = JSON.stringify({
+      version: 0.6,
+      elements: [
+        {
+          type: 'way',
+          id: 88,
+          center: { lat: 45.5, lon: -122.6 },
+          timestamp: '2024-01-01T00:00:00Z',
+          version: 1,
+          changeset: 1,
+          user: 'bob',
+          uid: 2,
+          nodes: [1, 2],
+          tags: { note: 't'.repeat(CACHE_MAX_BYTES + 1024) },
+        },
+      ],
+    });
+    respondWith(giantTags);
+
+    const bigTagStore = new Map<string, unknown>();
+    await service.query(QL, storeCaller(bigTagStore), undefined, { stripEditExtras: true });
+    await service.query(QL, storeCaller(bigTagStore), undefined, { stripEditExtras: true });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(bigTagStore.size).toBe(0);
   });
 });

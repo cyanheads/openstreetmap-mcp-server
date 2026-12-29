@@ -477,14 +477,17 @@ for (const { definition, input } of tools) {
       );
 
       it.each([
-        ['past', '120', 1, {}],
-        ['inside', '5', 4, { retryAttempts: 4 }],
+        ['past', 120, 1, {}],
+        ['inside', 5, 4, { retryAttempts: 4 }],
       ] as const)(
-        'carries a Retry-After %s the 30-second retry ceiling (%s s) after %i submission(s)',
+        'carries a Retry-After %s the 30-second retry ceiling (%i s) after %i submission(s)',
         async (_where, retryAfter, submissions, extra) => {
           const err = await failWith(
             () =>
-              new Response('slow down', { status: 429, headers: { 'Retry-After': retryAfter } }),
+              new Response('slow down', {
+                status: 429,
+                headers: { 'Retry-After': String(retryAfter) },
+              }),
           );
 
           expect(mockFetch).toHaveBeenCalledTimes(submissions);
@@ -497,6 +500,25 @@ for (const { definition, input } of tools) {
           expect(err.data.recovery?.hint).toBe(declared('rate_limited'));
         },
       );
+    });
+
+    describe('query_unsupported (#123, #166)', () => {
+      const NO_META_REMARK =
+        'runtime error: open64: 2 No such file or directory /db/nodes_meta.bin. Tried to use meta file but no meta files available on this instance.';
+
+      it('ends on query_unsupported (not retryable, notice severity) with its declared recovery hint', async () => {
+        const err = await failWith(() =>
+          Response.json({ version: 0.6, elements: [], remark: NO_META_REMARK }),
+        );
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+        expect(err.data).toMatchObject({ reason: 'query_unsupported', retryable: false });
+        expect(err.message).toContain(`${KEYED_ORIGIN}: no meta data`);
+        expect(err.data.recovery?.hint).toBe(declared('query_unsupported'));
+        expect(err.text).toContain(`Recovery: ${declared('query_unsupported')}`);
+        expect(err.text).toContain('(reason query_unsupported · not retryable');
+      });
     });
   });
 }

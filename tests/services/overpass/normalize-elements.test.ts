@@ -451,7 +451,8 @@ describe('the record print, split by type (#139)', () => {
       timeoutSeconds: 25,
       areaRef: { kind: 'relation', osmId: '237385' },
     });
-    for (const ql of [center, area]) expect(ql.endsWith(`\n${SPLIT.join('\n')}`)).toBe(true);
+    expect(center.endsWith(`\n${SPLIT.join('\n')}`)).toBe(true);
+    expect(area).toContain(`\n${SPLIT.join('\n')}\nmake area_crossing;`);
   });
 });
 
@@ -599,7 +600,7 @@ describe('OverpassService boundary area scope', () => {
     '.a convert scope ::id=id(),name=t["name"],boundary=t["boundary"],admin_level=t["admin_level"];out;';
 
   describe('buildAreaQuery', () => {
-    it('maps a relation ref with map_to_area and asks for the count sentinel and the scope print', () => {
+    it('maps a relation ref with map_to_area and asks for the count sentinel, scope print, and way crossing check', () => {
       const ql = service.buildAreaQuery({
         areaRef: { kind: 'relation', osmId: '237385' },
         tagKey: 'amenity',
@@ -618,6 +619,12 @@ describe('OverpassService boundary area scope', () => {
           '  way["amenity"="university"](area.a);',
           ');',
           'out center tags;',
+          '(._;)->.matched;',
+          'make area_crossing;',
+          'out;',
+          'way.matched->.mw;node(w.mw)->.n;',
+          '(.n; - node.n(area.a);)->.o;way.mw(bn.o);',
+          'out ids;',
         ].join('\n'),
       );
     });
@@ -643,6 +650,11 @@ describe('OverpassService boundary area scope', () => {
           'out center tags;',
           'rel.matched;',
           'out bb tags;',
+          'make area_crossing;',
+          'out;',
+          'rel.matched->.r;way(r.r)->.rw;node(w.rw)->.n;',
+          '(.n; - node.n(area.a);)->.o;way.rw(bn.o)->.ow;rel.r(bw.ow);',
+          'out ids;',
         ].join('\n'),
       );
       expect(ql).not.toContain('2413800188');
@@ -683,6 +695,11 @@ describe('OverpassService boundary area scope', () => {
             'out center tags;',
             'rel.matched;',
             'out bb tags;',
+            'make area_crossing;',
+            'out;',
+            'rel.matched->.r;way.matched->.mw;way(r.r)->.rw;(.mw;.rw;)->.w;node(w.w)->.n;',
+            '(.n; - node.n(area.a);)->.o;way.w(bn.o)->.ow;(way.mw(bn.o);rel.r(bw.ow););',
+            'out ids;',
           ].join('\n'),
         );
       },
@@ -1595,5 +1612,409 @@ describe('rankByCenter', () => {
       [1, haversineMeters(0, 0, 0, 0.001)],
       [3, undefined],
     ]);
+  });
+});
+
+/**
+ * Characterization + reproducing tests for #160 (within crossing features `extends_outside`)
+ * and #166 (`include_edit_info` metadata).
+ */
+describe('within crossing features (#160)', () => {
+  const SCOPE_PRINT =
+    '.a convert scope ::id=id(),name=t["name"],boundary=t["boundary"],admin_level=t["admin_level"];out;';
+  const RELATION_SENTINEL: OverpassElement = {
+    type: 'count',
+    id: 0,
+    tags: { nodes: '0', ways: '0', relations: '0', areas: '1', total: '1' },
+  };
+  const EMPTY_SENTINEL: OverpassElement = {
+    type: 'count',
+    id: 0,
+    tags: { nodes: '0', ways: '0', relations: '0', areas: '0', total: '0' },
+  };
+
+  it('characterization: readAreaScope without an area_crossing separator returns features untouched', () => {
+    const way: OverpassElement = {
+      type: 'way',
+      id: 10,
+      center: { lat: 47.6, lon: -122.3 },
+      tags: { leisure: 'park' },
+    };
+    const scope = service.readAreaScope([RELATION_SENTINEL, way]);
+    expect(scope.resolved).toBe(true);
+    expect(scope.elements).toEqual([way]);
+    expect(service.normalizeElements(scope.elements)[0]).not.toHaveProperty('extends_outside');
+  });
+
+  it('buildAreaQuery omits area_crossing completely for node-only queries', () => {
+    const ql = service.buildAreaQuery({
+      areaRef: { kind: 'relation', osmId: '1153346' },
+      tagKey: 'amenity',
+      tagValue: 'cafe',
+      elementTypes: ['node'],
+      timeoutSeconds: 25,
+    });
+    expect(ql).not.toContain('area_crossing');
+    expect(ql).not.toContain('->.matched');
+    expect(ql.endsWith('out center tags;')).toBe(true);
+  });
+
+  it('buildAreaQuery specializes crossing QL for way-only, relation-only, and mixed queries', () => {
+    const wayOnly = service.buildAreaQuery({
+      areaRef: { kind: 'way', osmId: '13800188' },
+      tagKey: 'leisure',
+      tagValue: 'park',
+      elementTypes: ['way'],
+      timeoutSeconds: 25,
+    });
+    expect(wayOnly).toBe(
+      [
+        '[out:json][timeout:25][maxsize:268435456];',
+        'way(13800188);map_to_area->.a;',
+        '.a out count;',
+        SCOPE_PRINT,
+        '(',
+        '  way["leisure"="park"](area.a);',
+        ');',
+        'out center tags;',
+        '(._;)->.matched;',
+        'make area_crossing;',
+        'out;',
+        'way.matched->.mw;node(w.mw)->.n;',
+        '(.n; - node.n(area.a);)->.o;way.mw(bn.o);',
+        'out ids;',
+      ].join('\n'),
+    );
+
+    const nodeAndWay = service.buildAreaQuery({
+      areaRef: { kind: 'relation', osmId: '237385' },
+      tagKey: 'leisure',
+      tagValue: 'park',
+      elementTypes: ['node', 'way'],
+      timeoutSeconds: 25,
+    });
+    expect(nodeAndWay).toContain('(._;)->.matched;\nmake area_crossing;\nout;\nway.matched->.mw;');
+
+    const relOnly = service.buildAreaQuery({
+      areaRef: { kind: 'relation', osmId: '1153346' },
+      tagKey: 'boundary',
+      tagValue: 'administrative',
+      filters: [{ tagKey: 'admin_level', tagValue: '8' }],
+      elementTypes: ['relation'],
+      timeoutSeconds: 25,
+    });
+    expect(relOnly).toBe(
+      [
+        '[out:json][timeout:25][maxsize:268435456];',
+        'rel(1153346);map_to_area->.a;',
+        '.a out count;',
+        SCOPE_PRINT,
+        '(',
+        '  relation["boundary"="administrative"]["admin_level"="8"](area.a);',
+        ')->.matched;',
+        '(node.matched;way.matched;);',
+        'out center tags;',
+        'rel.matched;',
+        'out bb tags;',
+        'make area_crossing;',
+        'out;',
+        'rel.matched->.r;way(r.r)->.rw;node(w.rw)->.n;',
+        '(.n; - node.n(area.a);)->.o;way.rw(bn.o)->.ow;rel.r(bw.ow);',
+        'out ids;',
+      ].join('\n'),
+    );
+
+    const mixedWithBounds = service.buildAreaQuery({
+      areaRef: { kind: 'relation', osmId: '237385' },
+      tagKey: 'name',
+      tagValue: 'Test Park',
+      elementTypes: ['node', 'way', 'relation'],
+      timeoutSeconds: 25,
+      printBounds: true,
+    });
+    expect(mixedWithBounds).toBe(
+      [
+        '[out:json][timeout:25][maxsize:268435456];',
+        'rel(237385);map_to_area->.a;',
+        'out bb ids;',
+        '.a out count;',
+        SCOPE_PRINT,
+        '(',
+        '  node["name"="Test Park"](area.a);',
+        '  way["name"="Test Park"](area.a);',
+        '  relation["name"="Test Park"](area.a);',
+        ')->.matched;',
+        '(node.matched;way.matched;);',
+        'out center tags;',
+        'rel.matched;',
+        'out bb tags;',
+        'make area_crossing;',
+        'out;',
+        'rel.matched->.r;way.matched->.mw;way(r.r)->.rw;(.mw;.rw;)->.w;node(w.w)->.n;',
+        '(.n; - node.n(area.a);)->.o;way.w(bn.o)->.ow;(way.mw(bn.o);rel.r(bw.ow););',
+        'out ids;',
+      ].join('\n'),
+    );
+  });
+
+  it('readAreaScope splits at area_crossing, marks crossing ways/relations without mutating inputs, and excludes trailing ids', () => {
+    const node: OverpassElement = {
+      type: 'node',
+      id: 1,
+      lat: 47.6,
+      lon: -122.3,
+      tags: { name: 'Inside Node' },
+    };
+    const containedWay: OverpassElement = {
+      type: 'way',
+      id: 2,
+      center: { lat: 47.6, lon: -122.3 },
+      tags: { name: 'Inside Way' },
+    };
+    const crossingWay: OverpassElement = {
+      type: 'way',
+      id: 3,
+      center: { lat: 47.7, lon: -122.2 },
+      tags: { name: 'Crossing Way' },
+    };
+    const crossingRel: OverpassElement = {
+      type: 'relation',
+      id: 4,
+      bounds: { minlat: 47.7, minlon: -122.4, maxlat: 47.8, maxlon: -122.2 },
+      tags: { name: 'Brier' },
+    };
+    const input = [
+      RELATION_SENTINEL,
+      {
+        type: 'scope',
+        id: 3601153346,
+        tags: { name: 'King County', boundary: 'administrative', admin_level: '6' },
+      },
+      node,
+      containedWay,
+      crossingWay,
+      crossingRel,
+      { type: 'area_crossing', id: 1 },
+      { type: 'node', id: 1 },
+      { type: 'way', id: 3 },
+      { type: 'relation', id: 4 },
+      { type: 'way', id: 9999 },
+    ] as OverpassElement[];
+
+    const scope = service.readAreaScope(input);
+    expect(scope.resolved).toBe(true);
+    expect(scope.boundary).toEqual({
+      name: 'King County',
+      boundary: 'administrative',
+      admin_level: '6',
+    });
+    expect(scope.elements).toHaveLength(4);
+    expect(scope.elements.map((el) => [el.type, el.id])).toEqual([
+      ['node', 1],
+      ['way', 2],
+      ['way', 3],
+      ['relation', 4],
+    ]);
+    // Input objects stay unmutated (important for cached / shared responses).
+    expect(crossingWay).not.toHaveProperty('extendsOutside');
+    expect(crossingRel).not.toHaveProperty('extendsOutside');
+
+    const pois = service.normalizeElements(scope.elements);
+    expect(pois).toHaveLength(4);
+    expect(pois[0]).not.toHaveProperty('extends_outside');
+    expect(pois[1]).not.toHaveProperty('extends_outside');
+    expect(pois[2]).toMatchObject({ osm_type: 'way', osm_id: 3, extends_outside: true });
+    expect(pois[3]).toMatchObject({ osm_type: 'relation', osm_id: 4, extends_outside: true });
+  });
+
+  it('readAreaScope handles unresolved boundary and printBounds with area_crossing sentinel', () => {
+    const boundsPrint: OverpassElement = {
+      type: 'relation',
+      id: 999,
+      bounds: { minlat: 1, minlon: 2, maxlat: 3, maxlon: 4 },
+    };
+    const unresolved = service.readAreaScope([
+      boundsPrint,
+      EMPTY_SENTINEL,
+      { type: 'area_crossing', id: 1 } as OverpassElement,
+    ]);
+    expect(unresolved).toStrictEqual({
+      resolved: false,
+      boundary: {},
+      bounds: boundsPrint.bounds,
+      elements: [],
+    });
+  });
+
+  it('normalizeElements drops area_crossing elements directly', () => {
+    const result = service.normalizeElements([
+      { type: 'area_crossing', id: 1 } as OverpassElement,
+      { type: 'node', id: 7, lat: 47.6, lon: -122.3 },
+    ]);
+    expect(result.map((poi) => poi.osm_id)).toEqual([7]);
+  });
+});
+
+describe('edit metadata (#166)', () => {
+  it('characterization: normalizeElements never leaks user, uid, nodes, or members and omits absent edit info', () => {
+    const raw = {
+      type: 'way',
+      id: 42,
+      center: { lat: 45.5, lon: -122.6 },
+      nodes: [1, 2, 3],
+      user: 'mapper',
+      uid: 999,
+      tags: { leisure: 'park', name: 'Laurelhurst Park' },
+    } as OverpassElement;
+    const [poi] = service.normalizeElements([raw]);
+    expect(poi).toStrictEqual({
+      osm_type: 'way',
+      osm_id: 42,
+      lat: 45.5,
+      lon: -122.6,
+      name: 'Laurelhurst Park',
+      tags: { leisure: 'park', name: 'Laurelhurst Park' },
+    });
+  });
+
+  it('normalizeElements maps timestamp->last_edited, version, changeset sparsely and ignores user/uid and malformed values', () => {
+    const elements = [
+      {
+        type: 'way',
+        id: 1,
+        center: { lat: 45.5, lon: -122.6 },
+        timestamp: '2023-11-23T11:28:19Z',
+        version: 2,
+        changeset: 144364939,
+        user: 'alice',
+        uid: 123,
+        nodes: [10, 11],
+        tags: { leisure: 'park' },
+      },
+      {
+        type: 'relation',
+        id: 2,
+        bounds: { minlat: 45.5, minlon: -122.7, maxlat: 45.6, maxlon: -122.6 },
+        timestamp: '2009-04-01T00:00:00Z',
+        members: [{ type: 'way', ref: 10, role: 'outer' }],
+        tags: { leisure: 'park' },
+      },
+      {
+        type: 'node',
+        id: 3,
+        lat: 45.51,
+        lon: -122.61,
+        timestamp: '',
+        version: Number.NaN,
+        changeset: 'bad' as unknown as number,
+        tags: {},
+      },
+    ] as OverpassElement[];
+
+    const pois = service.normalizeElements(elements);
+    expect(pois[0]).toStrictEqual({
+      osm_type: 'way',
+      osm_id: 1,
+      lat: 45.5,
+      lon: -122.6,
+      last_edited: '2023-11-23T11:28:19Z',
+      version: 2,
+      changeset: 144364939,
+      tags: { leisure: 'park' },
+    });
+    expect(pois[1]).toStrictEqual({
+      osm_type: 'relation',
+      osm_id: 2,
+      lat: 45.55,
+      lon: -122.65,
+      last_edited: '2009-04-01T00:00:00Z',
+      tags: { leisure: 'park' },
+    });
+    expect(pois[2]).toStrictEqual({
+      osm_type: 'node',
+      osm_id: 3,
+      lat: 45.51,
+      lon: -122.61,
+      tags: {},
+    });
+  });
+
+  it('matchBlock prints out center/bb meta across bbox, within, around, centerQuery, uncontained, and antimeridian supplement when includeEditInfo is true', () => {
+    const base = {
+      tagKey: 'leisure',
+      tagValue: 'park',
+      elementTypes: ['node' as const, 'way' as const, 'relation' as const],
+      timeoutSeconds: 25,
+    };
+
+    // includeEditInfo false is byte-identical to omitted.
+    const bboxOmitted = service.buildBboxQuery({
+      ...base,
+      south: 45.45,
+      west: -122.75,
+      north: 45.58,
+      east: -122.55,
+    });
+    const bboxFalse = service.buildBboxQuery({
+      ...base,
+      south: 45.45,
+      west: -122.75,
+      north: 45.58,
+      east: -122.55,
+      includeEditInfo: false,
+    });
+    expect(bboxFalse).toBe(bboxOmitted);
+
+    const bboxMeta = service.buildBboxQuery({
+      ...base,
+      south: 45.45,
+      west: -122.75,
+      north: 45.58,
+      east: -122.55,
+      includeEditInfo: true,
+    });
+    expect(bboxMeta).toContain('out center meta;');
+    expect(bboxMeta).toContain('out bb meta;');
+    expect(bboxMeta).not.toContain('out center tags;');
+    expect(bboxMeta).not.toContain('out bb tags;');
+
+    const areaMeta = service.buildAreaQuery({
+      ...base,
+      areaRef: { kind: 'relation', osmId: '1153346' },
+      printBounds: true,
+      includeEditInfo: true,
+    });
+    expect(areaMeta).toContain('out bb ids;');
+    expect(areaMeta).toContain('out center meta;');
+    expect(areaMeta).toContain('out bb meta;');
+    expect(areaMeta).toContain('make area_crossing;\nout;');
+    expect(areaMeta.endsWith('\nout ids;')).toBe(true);
+
+    const aroundParams = {
+      ...base,
+      lat: 0,
+      lon: 179.99,
+      radiusMeters: 5000,
+      includeEditInfo: true,
+    };
+    const aroundMeta = service.buildAroundQuery(aroundParams);
+    const rankMeta = service.buildAroundRankFrom(aroundParams);
+    for (const ql of [
+      aroundMeta,
+      rankMeta.centerQuery!,
+      rankMeta.uncontained!.query,
+      rankMeta.uncontained!.centerQuery!,
+    ]) {
+      expect(ql).toContain('out center meta;');
+      expect(ql).toContain('out bb meta;');
+      expect(ql).not.toContain('out center tags;');
+      expect(ql).not.toContain('out bb tags;');
+      // Antimeridian supplement prints meta on both native and extra halves.
+      expect(ql.match(/out center meta;/g)).toHaveLength(2);
+      expect(ql.match(/out bb meta;/g)).toHaveLength(2);
+    }
+    // Geometry prints remain untouched (`out ids geom(...)` and `out skel;`).
+    expect(aroundMeta).toContain('out ids geom(');
+    expect(aroundMeta).toContain('out skel;');
   });
 });

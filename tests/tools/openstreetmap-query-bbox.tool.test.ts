@@ -17,6 +17,7 @@ import type {
   OverpassPoi,
   OverpassResponse,
 } from '@/services/overpass/types.js';
+import { contentText as textOf } from '../helpers/content.js';
 import { pacerShed, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedCodeSpans, quotedNotice } from '../helpers/markdown.js';
 import { DASH_SPACE_GROUP, DICKS_FOLDED } from '../helpers/name-hint.js';
@@ -76,9 +77,6 @@ const NON_OVERPASS_5XX_BODY =
 
 /** A valid box query the error-path cases send, so only the service mock varies. */
 const CAFE_BOX = { south: 47.5, west: -122.5, north: 47.7, east: -122.2, amenity: 'cafe' };
-
-const textOf = (content: unknown) =>
-  (content as { type: string; text?: string }[]).map((block) => block.text ?? '').join('\n');
 
 // -------------------------------------------------------------------------
 
@@ -561,6 +559,33 @@ describe('openstreetmapQueryBbox', () => {
       expect(notice).not.toContain('cafe,_restaurant');
       expect(quotedNotice(textOf(result.content))).toBe(notice);
     });
+
+    it('composes tagHint, joinedHint, literalWildcardHint, and nameHint in order on confirmed-empty bbox (#158)', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      const result = await runToolContract(openstreetmapQueryBbox, {
+        ...box,
+        tag_key: 'Amenity',
+        tag_value: 'cafe, restaurant',
+        filters: [
+          { key: 'cuisine', value: '*' },
+          { key: 'name', value: "Dick's Drive-In" },
+        ],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      const tagIdx = notice.indexOf('retry with amenity=cafe, restaurant');
+      const joinedIdx = notice.indexOf(
+        'Amenity=cafe, restaurant was matched as one literal string.',
+      );
+      const wildcardIdx = notice.indexOf(
+        'cuisine=* was matched as a literal "*"; omit the value to match any cuisine.',
+      );
+      const nameIdx = notice.indexOf('Exact equality on name compares the whole value');
+      expect(tagIdx).toBeGreaterThan(-1);
+      expect(joinedIdx).toBeGreaterThan(tagIdx);
+      expect(wildcardIdx).toBeGreaterThan(joinedIdx);
+      expect(nameIdx).toBeGreaterThan(wildcardIdx);
+      expect(quotedNotice(textOf(result.content))).toBe(notice);
+    });
   });
 
   /**
@@ -678,7 +703,7 @@ describe('openstreetmapQueryBbox', () => {
       });
     });
 
-    it('throws invalid_tag when tag_value is explicitly blank', async () => {
+    it('treats a blank tag_value as key existence (#156)', async () => {
       const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapQueryBbox.errors });
       const input = openstreetmapQueryBbox.input.parse({
         south: 47.5,
@@ -688,9 +713,12 @@ describe('openstreetmapQueryBbox', () => {
         tag_key: 'leisure',
         tag_value: '',
       });
-      await expect(openstreetmapQueryBbox.handler(input, ctx)).rejects.toMatchObject({
-        data: { reason: 'invalid_tag' },
-      });
+      await openstreetmapQueryBbox.handler(input, ctx);
+      expect(getEnrichment(ctx).effectiveTag).toBe('leisure');
+      expect(mockBuildBboxQuery).toHaveBeenCalledWith(
+        expect.objectContaining({ tagKey: 'leisure' }),
+      );
+      expect(mockBuildBboxQuery.mock.calls[0]?.[0]).not.toHaveProperty('tagValue');
     });
 
     it('throws invalid_tag when neither amenity nor tag_key is provided', async () => {
@@ -744,7 +772,7 @@ describe('openstreetmapQueryBbox', () => {
       // #106: with a 256 MiB budget declared, a large within boundary is the likeliest
       // convenience call to run out of memory, so the hint names it beside the box.
       const declared =
-        'Narrow the query: reduce the bounding box area or use a smaller within boundary, add more specific tag filters, or limit element_types.';
+        'Narrow the query: reduce the bounding box area or use a smaller within boundary, add more specific tag filters, limit element_types, or drop include_edit_info.';
       expect(err.data.recovery?.hint).toBe(declared);
       expect(err.text).toContain(`Recovery: ${declared}`);
     });
@@ -1625,5 +1653,147 @@ describe('openstreetmapQueryBbox sort_by (#127) and tag_keys (#125)', () => {
     });
     expect(atCap.isError).not.toBe(true);
     expect(peaksOf(atCap).map((peak) => peak.tags)).toEqual([{ ele: '1148' }]);
+  });
+});
+
+describe('openstreetmapQueryBbox include_edit_info (#166)', () => {
+  const builder = new OverpassService({} as AppConfig, {} as StorageService);
+  const BOX = {
+    south: 45.45,
+    west: -122.75,
+    north: 45.58,
+    east: -122.55,
+    tag_key: 'leisure',
+    tag_value: 'park',
+  };
+
+  beforeEach(() => {
+    mockBuildBboxQuery.mockReset().mockImplementation((params) => builder.buildBboxQuery(params));
+    mockNormalizeElements
+      .mockReset()
+      .mockImplementation((elements) => builder.normalizeElements(elements));
+    mockQuery.mockReset().mockResolvedValue({
+      version: 0.6,
+      osm3s: { timestamp_osm_base: '2026-12-20T00:00:00Z' },
+      elements: [
+        {
+          type: 'way',
+          id: 42,
+          center: { lat: 45.52, lon: -122.62 },
+          timestamp: '2023-11-23T11:28:19Z',
+          version: 7,
+          changeset: 144364939,
+          tags: { leisure: 'park', name: 'Laurelhurst Park' },
+        },
+        {
+          type: 'node',
+          id: 43,
+          lat: 45.51,
+          lon: -122.63,
+          timestamp: '2009-03-01T00:00:00Z',
+          tags: { leisure: 'park' },
+        },
+      ] as OverpassElement[],
+    });
+  });
+
+  it('threads includeEditInfo and stripEditExtras, surfaces edit metadata sparsely on both surfaces, and keeps false identical to omitted', async () => {
+    const omitted = await runToolContract(openstreetmapQueryBbox, BOX);
+    const explicitFalse = await runToolContract(openstreetmapQueryBbox, {
+      ...BOX,
+      include_edit_info: false,
+    });
+    expect(mockBuildBboxQuery.mock.calls[1]).toEqual(mockBuildBboxQuery.mock.calls[0]);
+    expect(JSON.stringify(explicitFalse.structuredContent)).toBe(
+      JSON.stringify(omitted.structuredContent),
+    );
+    expect(JSON.stringify(explicitFalse.content)).toBe(JSON.stringify(omitted.content));
+
+    mockBuildBboxQuery.mockClear();
+    mockQuery.mockClear();
+    const withMeta = await runToolContract(openstreetmapQueryBbox, {
+      ...BOX,
+      include_edit_info: true,
+    });
+
+    expect(withMeta.isError).not.toBe(true);
+    expect(mockBuildBboxQuery.mock.calls[0]?.[0]).toMatchObject({ includeEditInfo: true });
+    expect(mockQuery.mock.calls[0]?.[0]).toContain('out center meta;');
+    expect((mockQuery.mock.calls[0] as unknown[])[3]).toEqual({ stripEditExtras: true });
+
+    const elements = (withMeta.structuredContent as { elements: Array<Record<string, unknown>> })
+      .elements;
+    expect(elements[0]).toMatchObject({
+      osm_id: 42,
+      last_edited: '2023-11-23T11:28:19Z',
+      version: 7,
+      changeset: 144364939,
+    });
+    // Sparse: node 43 carried only timestamp.
+    expect(elements[1]).toMatchObject({ osm_id: 43, last_edited: '2009-03-01T00:00:00Z' });
+    expect(elements[1]).not.toHaveProperty('version');
+    expect(elements[1]).not.toHaveProperty('changeset');
+
+    const text = textOf(withMeta.content);
+    expect(text).toContain('**Last edited:** 2023-11-23T11:28:19Z');
+    expect(text).toContain('**Version:** 7');
+    expect(text).toContain('**Changeset:** 144364939');
+    expect(text).toContain('**Last edited:** 2009-03-01T00:00:00Z');
+  });
+
+  it('escapes hostile last_edited text in format() while keeping raw value in structuredContent', () => {
+    const hostile = '2024-01-01 *bold* [link](https://evil.example)';
+    const blocks = openstreetmapQueryBbox.format!({
+      elements: [
+        {
+          osm_type: 'way',
+          osm_id: 1,
+          last_edited: hostile,
+          version: 3,
+          changeset: 99,
+          tags: { leisure: 'park' },
+        },
+      ],
+      attribution: 'Data © OpenStreetMap contributors, ODbL 1.0',
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('\\*bold\\*');
+    expect(text).not.toMatch(/(?<!\\)\]\(/);
+    expect(markdownText(text)).toContain(`Last edited: ${hostile}`);
+  });
+
+  it('remaps query_unsupported with non-retryable notice severity and drop-include_edit_info recovery', async () => {
+    mockQuery.mockRejectedValue(
+      new McpError(
+        JsonRpcErrorCode.ServiceUnavailable,
+        'No configured Overpass endpoint holds the data this query reads — https://overpass.example: no meta data.',
+        {
+          reason: 'query_unsupported',
+          retryable: false,
+          errorSource: 'OverpassEndpointsUnsupported',
+        },
+      ),
+    );
+    const err = await wireError(
+      openstreetmapQueryBbox,
+      { ...BOX, include_edit_info: true },
+      { tenantId: 'test' },
+    );
+    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(err.data).toMatchObject({ reason: 'query_unsupported', retryable: false });
+    expect(err.data.recovery?.hint).toContain('include_edit_info');
+    expect(err.text).toContain('(reason query_unsupported · not retryable');
+  });
+
+  it('rejects non-boolean include_edit_info at the schema before hitting Overpass', async () => {
+    const result = await runToolContract(openstreetmapQueryBbox, {
+      ...BOX,
+      include_edit_info: 'invalid',
+    } as never);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(mockQuery).not.toHaveBeenCalled();
   });
 });

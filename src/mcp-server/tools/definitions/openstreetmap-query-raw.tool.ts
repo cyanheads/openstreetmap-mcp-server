@@ -433,6 +433,24 @@ export const openstreetmapQueryRaw = tool('openstreetmap_query_raw', {
     let ql = input.query.trim();
 
     /**
+     * Preflight (#159): a non-empty string with none of `[`, `(`, or `;` cannot be Overpass QL,
+     * so route a place name or address to openstreetmap_search_places before asking for
+     * `[out:json]` (which would only produce a parse error). Blank input and anything carrying
+     * `[`, `(`, or `;` fall through to the `[out:json]` check and its declared recovery hint.
+     */
+    if (ql.length > 0 && !/[[(;]/.test(ql)) {
+      throw ctx.fail(
+        'query_error',
+        'This text is not Overpass QL. Use openstreetmap_search_places to geocode a place name or address.',
+        {
+          recovery: {
+            hint: 'Call openstreetmap_search_places with this text as query to geocode a place name or address. To run Overpass QL instead, start the query with [out:json] (e.g. "[out:json][timeout:15];node[\\"natural\\"=\\"peak\\"](47.5,-122.5,47.7,-122.2);out body;").',
+          },
+        },
+      );
+    }
+
+    /**
      * Preflight: require the output directive before calling the service. Without
      * it Overpass returns XML, JSON.parse throws, and the error surfaces as
      * InternalError. Matched with Overpass's own spacing and case tolerance, so a

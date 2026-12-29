@@ -22,7 +22,7 @@ import {
   MAX_OSM_ID,
   parseOsmRef,
 } from './openstreetmap-osm-ids.js';
-import { joinedValueHint, tagRetryHint } from './openstreetmap-tag-hint.js';
+import { joinedValueHint, literalWildcardHint, tagRetryHint } from './openstreetmap-tag-hint.js';
 import {
   crossTagModes,
   describeTagChain,
@@ -175,7 +175,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         ])
         .optional()
         .describe(
-          'OSM boundary to search inside, as one ref: R plus a relation id ("R237385", Seattle) or W plus a closed-way id ("W13800188", a park), case-insensitive, or the object path ("relation/237385") or its openstreetmap.org URL. Take it from osm_type plus osm_id on openstreetmap_search_places, openstreetmap_reverse_geocode, or openstreetmap_lookup_objects. The alternative to the four corner fields, never both. A node ref is rejected: a node is never an area. A ref that maps to no Overpass area returns an empty page whose notice names the cause.',
+          'OSM boundary to search inside, as one ref: R plus a relation id ("R237385", Seattle) or W plus a closed-way id ("W13800188", a park), case-insensitive, or the object path ("relation/237385") or its openstreetmap.org URL. Take it from osm_type plus osm_id on openstreetmap_search_places, openstreetmap_reverse_geocode, or openstreetmap_lookup_objects. Matches any feature overlapping the boundary; crossing ways and relations carry extends_outside: true. The alternative to the four corner fields, never both. A node ref is rejected: a node is never an area. A ref that maps to no Overpass area returns an empty page whose notice names the cause.',
         ),
       south: z
         .number()
@@ -183,7 +183,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         .max(90)
         .optional()
         .describe(
-          'Southern boundary latitude (minimum latitude). One of four corner fields: supply all four, or use within instead.',
+          'Southern boundary latitude (minimum latitude). One of four corner fields: supply all four (matches features overlapping the box without setting extends_outside), or use within instead.',
         ),
       west: z
         .number()
@@ -223,7 +223,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         .string()
         .optional()
         .describe(
-          'Literal value paired with tag_key for exact equality (e.g., "park", "supermarket"); omit (or pass "*" on primary feature keys like amenity or shop) for key existence. Exact equality misses semicolon-list values (cuisine=pizza;italian); tag_value_match "list_item" catches them. Explicit empty or whitespace-only values are invalid. Keys and values are trimmed; blank unused fields are ignored in amenity mode.',
+          'Literal value paired with tag_key for exact equality (e.g., "park", "supermarket"); omit, leave blank (or pass "*" on primary feature keys like amenity or shop) for key existence. Exact equality misses semicolon-list values (cuisine=pizza;italian); tag_value_match "list_item" catches them. Keys and values are trimmed; blank unused fields are ignored in amenity mode.',
         ),
       tag_value_match: z
         .enum(['exact', 'list_item'])
@@ -244,7 +244,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
                 .string()
                 .optional()
                 .describe(
-                  'Literal value to match. Omit (or pass "*" on primary feature keys) for key existence; an explicitly blank value is invalid. Trimmed before matching.',
+                  'Literal value to match. Omit or leave blank (or pass "*" on primary feature keys) for key existence. Trimmed before matching.',
                 ),
               match: z
                 .enum(['exact', 'list_item'])
@@ -270,6 +270,12 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
         ),
       tag_keys: tagKeysInput,
       sort_by: sortByInput,
+      include_edit_info: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Include per-feature OSM edit metadata (last_edited, version, changeset). Increases upstream response size and fails with query_unsupported on endpoints built without metadata.',
+        ),
       limit: z
         .number()
         .int()
@@ -321,6 +327,30 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
               .number()
               .optional()
               .describe("Longitude: a node's own, or a way's or relation's bounding-box center."),
+            extends_outside: z
+              .boolean()
+              .optional()
+              .describe(
+                'True when a way or relation matched under within has any way node (or direct member way node) outside the boundary — any extent flags it. Omitted for nodes, contained features, and four-corner box queries.',
+              ),
+            last_edited: z
+              .string()
+              .optional()
+              .describe(
+                'ISO 8601 UTC timestamp of the last edit to this OSM object (not field verification; unchanged on ways and relations when only member nodes or ways move). Present only when include_edit_info is true and reported by the endpoint.',
+              ),
+            version: z
+              .number()
+              .optional()
+              .describe(
+                'OSM object version number. Present only when include_edit_info is true and reported by the endpoint.',
+              ),
+            changeset: z
+              .number()
+              .optional()
+              .describe(
+                'OSM changeset ID of the last edit. Present only when include_edit_info is true and reported by the endpoint.',
+              ),
             name: z.string().optional().describe('Feature name from OSM tags.'),
             tags: z
               .record(z.string(), z.string())
@@ -331,7 +361,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
           .describe('A single matching OSM feature.'),
       )
       .describe(
-        'Matching OSM features inside the requested scope — the bounding box, or the within boundary — up to the limit. Unless sort_by ranks them they arrive nodes, then ways, then relations, each by ascending OSM id, which is not a ranking.',
+        'Matching OSM features overlapping the requested scope — the bounding box, or the within boundary (crossing ways and relations carry extends_outside: true) — up to the limit. Unless sort_by ranks them they arrive nodes, then ways, then relations, each by ascending OSM id, which is not a ranking.',
       ),
     data_timestamp: z
       .string()
@@ -388,7 +418,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       .string()
       .optional()
       .describe(
-        'Why this page is empty and what to try: the within ref resolved to no Overpass area, nothing matched (change the scope or tag; for an exact name, a name search to run), or offset ran past the end (retry lower). On any page, also names the tag to retry with when amenity names a value OpenStreetMap tags under another key (tourism=museum, not amenity=museum) or a primary feature key or value was sent capitalized or spaced (amenity=fast_food). Absent otherwise.',
+        "Why this page is empty and what to try: the within ref resolved to no Overpass area, nothing matched (change the scope or tag; for an exact name, a name search to run), or offset ran past the end (retry lower). On any page, also names the tag to retry with when amenity uses another key's value or an everyday term (tourism=museum, amenity=fuel) or a primary feature key or value was sent capitalized or spaced (amenity=fast_food), and counts matched features extending outside a within boundary when non-zero. Absent otherwise.",
       ),
     limitNotice: limitNoticeField,
   },
@@ -429,9 +459,9 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       reason: 'invalid_tag',
       code: JsonRpcErrorCode.ValidationError,
       severity: 'notice',
-      when: 'Tag modes conflict or are missing, a key or supplied value is blank, keys repeat after trimming, a list_item match has no value, or a key or value carries disallowed Overpass QL metacharacters (" \\ [ ] ; ( ) in keys; " \\ in exact values; " \\ ; in list_item values).',
+      when: 'Tag modes conflict or are missing, a filter key is blank, keys repeat after trimming, a list_item match has no value, or a key or value carries disallowed Overpass QL metacharacters (" \\ [ ] ; ( ) in keys; " \\ in exact values; " \\ ; in list_item values).',
       recovery:
-        'Provide either amenity (e.g., "hospital") or tag_key (e.g., "shop"); omit tag_value for key existence or supply a nonblank literal value for equality. Use at most five additional filters with unique trimmed keys; omit an entry value for existence, never send a blank value. A list_item match needs a value and never applies to amenity; use tag_key "amenity" instead. Keys disallow Overpass QL metacharacters (" \\ [ ] ; ( )); exact values disallow " and \\; list_item values disallow ", \\, and ;; use openstreetmap_query_raw for arbitrary Overpass QL.',
+        'Provide either amenity (e.g., "hospital") or tag_key (e.g., "shop"); omit or leave tag_value blank for key existence, or supply a literal value for equality. Use at most five additional filters with unique nonblank trimmed keys; omit or leave an entry value blank for existence. A list_item match needs a nonblank value and never applies to amenity; use tag_key "amenity" instead. Keys disallow Overpass QL metacharacters (" \\ [ ] ; ( )); exact values disallow " and \\; list_item values disallow ", \\, and ;; use openstreetmap_query_raw for arbitrary Overpass QL.',
     },
     {
       reason: 'query_timeout',
@@ -448,7 +478,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       severity: 'notice',
       when: "Overpass ran out of memory on this query, or its response passed the server's 64 MiB read ceiling.",
       recovery:
-        'Narrow the query: reduce the bounding box area or use a smaller within boundary, add more specific tag filters, or limit element_types.',
+        'Narrow the query: reduce the bounding box area or use a smaller within boundary, add more specific tag filters, limit element_types, or drop include_edit_info.',
       thrownBy: 'service',
     },
     {
@@ -511,6 +541,16 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       thrownBy: 'service',
     },
     {
+      reason: 'query_unsupported',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      severity: 'notice',
+      when: 'Every configured endpoint lacks the metadata include_edit_info reads.',
+      retryable: false,
+      recovery:
+        'No configured Overpass endpoint holds edit metadata, so a retry gets the same answer. Drop include_edit_info, or point OSM_OVERPASS_BASE_URL or OSM_OVERPASS_ENDPOINTS at an instance with metadata such as overpass-api.de.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'pacer_shed',
       code: JsonRpcErrorCode.RateLimited,
       when: 'The query waited 30 seconds in total for an Overpass slot while other calls held every slot it could take.',
@@ -553,6 +593,7 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       ...resolved,
       elementTypes: input.element_types,
       timeoutSeconds: input.timeout_seconds,
+      ...(input.include_edit_info && { includeEditInfo: true }),
     };
     /**
      * A boundary's bounds are printed only when an exact name could draw the name-search hint,
@@ -567,7 +608,10 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
           })
         : service.buildBboxQuery({ ...scope.box, ...common });
 
-    const response = await service.query(ql, ctx).catch((err) => {
+    const response = await (input.include_edit_info
+      ? service.query(ql, ctx, undefined, { stripEditExtras: true })
+      : service.query(ql, ctx)
+    ).catch((err) => {
       if (err instanceof McpError) {
         const data = err.data as Record<string, unknown> | undefined;
         const reason = data?.reason as string | undefined;
@@ -604,7 +648,8 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
           reason === 'upstream_error' ||
           reason === 'endpoints_exhausted' ||
           reason === 'endpoints_unavailable' ||
-          reason === 'endpoints_rejected'
+          reason === 'endpoints_rejected' ||
+          reason === 'query_unsupported'
         ) {
           throw ctx.fail(reason, err.message);
         }
@@ -669,10 +714,11 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
     /**
      * `ctx.enrich.notice()` keeps only its last write, so the page's one notice is composed
      * here and written once. The tag hint — a primary key's conventional spelling (#124) or a
-     * stray amenity's key (#84) — replaces the generic advice on an empty page, follows the
-     * paging notice, and stands alone on a page of matches; an unresolved boundary keeps its
-     * own notice, which points at the ref rather than the tag. On a confirmed-empty page, the
-     * joined-value hint (#152) follows the tag hint, then the name-search hint (#136).
+     * stray/everyday amenity's tag (#84, #162) — replaces the generic advice on an empty page,
+     * follows the paging notice, and stands alone on a page of matches; an unresolved boundary
+     * keeps its own notice, which points at the ref rather than the tag. On a confirmed-empty
+     * page, the joined-value hint (#152) follows the tag hint, then the literal-wildcard hint
+     * (#158), then the name-search hint (#136).
      */
     const tagHint = tagRetryHint(resolved);
     let notice = tagHint;
@@ -699,8 +745,11 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
             ? { areaRef: scope.areaRef, bounds: areaScope.bounds }
             : scope;
         const joinedHint = joinedValueHint(resolved, Boolean(input.amenity?.trim()));
+        const wildcardHint = literalWildcardHint(resolved);
         notice = `No ${effectiveTag} features found ${scope.label}. ${
-          [tagHint, joinedHint, nameSearchHint(resolved, hintScope)].filter(Boolean).join(' ') ||
+          [tagHint, joinedHint, wildcardHint, nameSearchHint(resolved, hintScope)]
+            .filter(Boolean)
+            .join(' ') ||
           ('areaRef' in scope
             ? 'Try a different tag, or a boundary that encloses more.'
             : 'Try a larger bbox, a different tag, or verify the coordinates.')
@@ -719,6 +768,11 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
             : `. Retry with offset ${total - limit} for the last page, or offset 0 for the first.`;
         notice = `Offset ${input.offset} is past the end of the result set: ${total} ${effectiveTag} feature${total === 1 ? '' : 's'} matched ${scope.label}${retry}${tagHint ? ` ${tagHint}` : ''}`;
       }
+    }
+    const crossingCount = areaScope ? allPois.filter((poi) => poi.extends_outside).length : 0;
+    if (crossingCount > 0 && 'ref' in scope) {
+      const crossingNotice = `${crossingCount} matched feature${crossingCount === 1 ? ' extends' : 's extend'} outside ${scope.ref} (marked extends_outside: true); within matches any feature overlapping the boundary.`;
+      notice = notice ? `${notice} ${crossingNotice}` : crossingNotice;
     }
     if (notice) ctx.enrich.notice(notice);
 
@@ -743,6 +797,18 @@ export const openstreetmapQueryBbox = tool('openstreetmap_query_bbox', {
       lines.push(`**OSM:** ${el.osm_type.charAt(0).toUpperCase()}${el.osm_id}`);
       if (el.lat !== undefined && el.lon !== undefined) {
         lines.push(`**Coordinates:** ${el.lat}, ${el.lon}`);
+      }
+      if (el.extends_outside) {
+        lines.push('**Extends outside:** yes');
+      }
+      if (el.last_edited !== undefined) {
+        lines.push(`**Last edited:** ${escapeMarkdownText(el.last_edited)}`);
+      }
+      if (el.version !== undefined) {
+        lines.push(`**Version:** ${el.version}`);
+      }
+      if (el.changeset !== undefined) {
+        lines.push(`**Changeset:** ${el.changeset}`);
       }
       const tagEntries = Object.entries(el.tags)
         .map(([k, v]) => `${escapeMarkdownText(k)}=${escapeMarkdownText(v)}`)

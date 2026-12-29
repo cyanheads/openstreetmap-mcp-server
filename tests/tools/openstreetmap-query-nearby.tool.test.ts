@@ -22,6 +22,7 @@ import type {
   OverpassResponse,
   OverpassResult,
 } from '@/services/overpass/types.js';
+import { contentText as textOf } from '../helpers/content.js';
 import { pacerShed, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedCodeSpans, quotedNotice } from '../helpers/markdown.js';
 import { DASH_SPACE_GROUP, DICKS_FOLDED } from '../helpers/name-hint.js';
@@ -123,10 +124,6 @@ const CONTAINMENT_UNCHECKED =
 /** The caveat a confirmed-empty nearby result carries when relations were searched (#150). */
 const RELATION_AREA_CAVEAT =
   'A containing relation without an Overpass area (typically an unnamed multipolygon; Overpass builds relation areas only for named multipolygon, boundary, or admin_level relations, or postal_code/addr:postcode) is found only when its outline lies within radius_meters.';
-
-/** The `content[]` text a client reads. */
-const textOf = (content: unknown) =>
-  (content as { type: string; text?: string }[]).map((block) => block.text ?? '').join('\n');
 
 // -------------------------------------------------------------------------
 
@@ -922,6 +919,49 @@ describe('openstreetmapQueryNearby', () => {
       expect(notice).not.toContain(RELATION_AREA_CAVEAT);
       expect(notice).toContain('2 additional candidates across the antimeridian');
     });
+
+    it('composes tagHint, joinedHint, literalWildcardHint, nameHint, and trailing in order (#158)', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      mockQuery.mockResolvedValue({ ...mockResponse, containmentUnchecked: true as const });
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        ...center,
+        tag_key: 'Amenity',
+        tag_value: 'cafe, restaurant',
+        filters: [
+          { key: 'cuisine', value: '*' },
+          { key: 'name', value: "Dick's Drive-In" },
+        ],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      const tagIdx = notice.indexOf('retry with amenity=cafe, restaurant');
+      const joinedIdx = notice.indexOf(
+        'Amenity=cafe, restaurant was matched as one literal string.',
+      );
+      const wildcardIdx = notice.indexOf(
+        'cuisine=* was matched as a literal "*"; omit the value to match any cuisine.',
+      );
+      const nameIdx = notice.indexOf('Exact equality on name compares the whole value');
+      const trailingIdx = notice.indexOf(`\n${CONTAINMENT_UNCHECKED}`);
+      expect(tagIdx).toBeGreaterThan(-1);
+      expect(joinedIdx).toBeGreaterThan(tagIdx);
+      expect(wildcardIdx).toBeGreaterThan(joinedIdx);
+      expect(nameIdx).toBeGreaterThan(wildcardIdx);
+      expect(trailingIdx).toBeGreaterThan(nameIdx);
+      expect(quotedNotice(textOf(result.content))).toBe(notice);
+    });
+
+    it('suppresses literalWildcardHint when uncheckedCandidates leaves empty unconfirmed (#158)', async () => {
+      mockNormalizeElements.mockReturnValue([]);
+      mockQuery.mockResolvedValue({ ...mockResponse, uncheckedCandidates: 2 });
+      const result = await runToolContract(openstreetmapQueryNearby, {
+        ...center,
+        amenity: 'restaurant',
+        filters: [{ key: 'cuisine', value: '*' }],
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).not.toContain('matched as a literal "*"');
+      expect(notice).toContain('2 additional candidates across the antimeridian');
+    });
   });
 
   describe('Overpass relation-area caveat (#150)', () => {
@@ -1124,7 +1164,7 @@ describe('openstreetmapQueryNearby', () => {
       });
     });
 
-    it('throws invalid_tag when tag_value is explicitly blank', async () => {
+    it('treats a blank tag_value as key existence (#156)', async () => {
       const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapQueryNearby.errors });
       const input = openstreetmapQueryNearby.input.parse({
         lat: 47.6,
@@ -1132,8 +1172,147 @@ describe('openstreetmapQueryNearby', () => {
         tag_key: 'leisure',
         tag_value: '',
       });
-      await expect(openstreetmapQueryNearby.handler(input, ctx)).rejects.toMatchObject({
-        data: { reason: 'invalid_tag' },
+      await openstreetmapQueryNearby.handler(input, ctx);
+      expect(getEnrichment(ctx).effectiveTag).toBe('leisure');
+      expect(mockBuildAroundQuery).toHaveBeenCalledWith(
+        expect.objectContaining({ tagKey: 'leisure' }),
+      );
+      expect(mockBuildAroundQuery.mock.calls[0]?.[0]).not.toHaveProperty('tagValue');
+    });
+
+    describe('missing coordinates point to openstreetmap_search_places (#159)', () => {
+      it.each([
+        { label: 'place name under unknown query key', args: { query: 'Space Needle, Seattle' } },
+        { label: 'empty object', args: {} },
+        { label: 'lat only', args: { lat: 47.6 } },
+        { label: 'lon only', args: { lon: -122.3 } },
+      ])(
+        'rejects $label with invalid_arguments naming openstreetmap_search_places on every surface',
+        async ({ args }) => {
+          const result = await runToolContract(openstreetmapQueryNearby, args as never);
+          expect(result.isError).toBe(true);
+          const error = (
+            result.structuredContent as {
+              error: {
+                code: number;
+                message: string;
+                data: { reason: string; recovery?: { hint?: string } };
+              };
+            }
+          ).error;
+          expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+          expect(error.data.reason).toBe('invalid_arguments');
+          expect(error.message).toContain('openstreetmap_search_places');
+          expect(error.data.recovery?.hint).toContain('openstreetmap_search_places');
+          expect(textOf(result.content)).toContain('openstreetmap_search_places');
+          expect(mockQuery).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([
+        {
+          label: 'null lat',
+          args: { lat: null, lon: -122.3, amenity: 'cafe' },
+          field: 'lat',
+          expected: 'null',
+        },
+        {
+          label: 'empty string lat',
+          args: { lat: '', lon: -122.3, amenity: 'cafe' },
+          field: 'lat',
+          expected: 'a string',
+        },
+        {
+          label: 'non-numeric lat',
+          args: { lat: 'abc', lon: -122.3, amenity: 'cafe' },
+          field: 'lat',
+          expected: 'a string',
+        },
+        {
+          label: 'null lon',
+          args: { lat: 47.6, lon: null, amenity: 'cafe' },
+          field: 'lon',
+          expected: 'null',
+        },
+        {
+          label: 'both null',
+          args: { lat: null, lon: null, amenity: 'cafe' },
+          field: 'lat',
+          expected: 'null',
+        },
+      ])(
+        'preserves wrong-type rejection for $label (not converted to missing)',
+        async ({ args, field, expected }) => {
+          const result = await runToolContract(openstreetmapQueryNearby, args as never);
+          expect(result.isError).toBe(true);
+          const error = (
+            result.structuredContent as {
+              error: {
+                code: number;
+                data: {
+                  reason: string;
+                  issues: { code: string; path: (string | number)[] }[];
+                  recovery?: { hint?: string };
+                };
+              };
+            }
+          ).error;
+          expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+          expect(error.data.reason).toBe('invalid_arguments');
+          expect(error.data.issues).toContainEqual(
+            expect.objectContaining({ code: 'invalid_type', path: [field] }),
+          );
+          expect(error.data.recovery?.hint).toContain(`not ${expected}`);
+          expect(mockQuery).not.toHaveBeenCalled();
+        },
+      );
+
+      it('preserves string_as_number, inputAliases, and #156/#166 in combination', async () => {
+        const strCoords = await runToolContract(openstreetmapQueryNearby, {
+          lat: '47.6',
+          lon: '-122.3',
+          tag_key: 'shop',
+          tag_value: '',
+          tag_value_match: '',
+          include_edit_info: true,
+        } as never);
+        expect(strCoords.isError).not.toBe(true);
+        expect(mockBuildAroundQuery).toHaveBeenCalledWith(
+          expect.objectContaining({
+            lat: 47.6,
+            lon: -122.3,
+            tagKey: 'shop',
+            includeEditInfo: true,
+          }),
+        );
+
+        const aliased = await runToolContract(openstreetmapQueryNearby, {
+          latitude: '47.6',
+          longitude: '-122.3',
+          amenity: 'cafe',
+        } as never);
+        expect(aliased.isError).not.toBe(true);
+      });
+
+      it('preserves advertised required, additionalProperties, anyOf, and search_places pointer on lat/lon', () => {
+        const hook = (
+          openstreetmapQueryNearby.input as unknown as {
+            '~standard': {
+              jsonSchema: { input: (o: { target: string }) => Record<string, unknown> };
+            };
+          }
+        )['~standard'].jsonSchema.input;
+        const schema = hook({ target: 'draft-2020-12' });
+        expect(schema.type).toBe('object');
+        expect(schema.required).toEqual(['lat', 'lon']);
+        expect(schema.additionalProperties).toBe(false);
+        expect(schema.anyOf).toEqual([
+          { type: 'object', required: ['amenity'] },
+          { type: 'object', required: ['tag_key'] },
+        ]);
+        const props = schema.properties as Record<string, { description?: string }>;
+        expect(props.lat?.description).toContain('openstreetmap_search_places');
+        expect(props.lon?.description).toContain('openstreetmap_search_places');
       });
     });
 
@@ -2076,7 +2255,7 @@ describe('openstreetmapQueryNearby past the read ceiling', () => {
         data: {
           reason: 'result_too_large',
           recovery: {
-            hint: 'Narrow the query: reduce radius_meters, add more specific tag filters, or limit element_types.',
+            hint: 'Narrow the query: reduce radius_meters, add more specific tag filters, limit element_types, or drop include_edit_info.',
           },
         },
       },
@@ -2549,5 +2728,324 @@ describe('openstreetmapQueryNearby tag_keys (#125)', () => {
       { wikidata: 'Q5083' },
       { wikidata: 'Q108861' },
     ]);
+  });
+});
+
+describe('openstreetmapQueryNearby include_edit_info (#166)', () => {
+  let http: ReturnType<typeof createFetchMock>;
+  const QUERY = {
+    lat: 47.6205,
+    lon: -122.3493,
+    radius_meters: 100,
+    tag_key: 'leisure',
+    tag_value: 'park',
+    element_types: ['way' as const, 'relation' as const],
+  };
+
+  beforeEach(() => {
+    serviceMode.real = true;
+    initOverpassService({} as AppConfig, {} as StorageService);
+  });
+
+  afterEach(() => {
+    http?.restore();
+    serviceMode.real = false;
+  });
+
+  it('keeps include_edit_info false byte-identical to omitted and threads meta + stripping when true on is_in matches', async () => {
+    const responseBody = {
+      version: 0.6,
+      osm3s: {
+        timestamp_osm_base: '2026-12-20T00:00:00Z',
+        timestamp_areas_base: '2026-12-19T12:00:00Z',
+      },
+      elements: [
+        {
+          type: 'way',
+          id: 500,
+          center: { lat: 47.621, lon: -122.35 },
+          timestamp: '2023-11-23T11:28:19Z',
+          version: 5,
+          changeset: 144364939,
+          user: 'mapper_a',
+          uid: 101,
+          nodes: [1, 2, 3, 4, 1],
+          tags: { leisure: 'park', name: 'Contained Park' },
+        },
+        {
+          type: 'relation',
+          id: 600,
+          bounds: { minlat: 47.619, minlon: -122.351, maxlat: 47.622, maxlon: -122.348 },
+          timestamp: '2012-06-15T08:00:00Z',
+          members: [{ type: 'way', ref: 500, role: 'outer' }],
+          tags: { leisure: 'park', type: 'multipolygon', name: 'Sparse Relation Park' },
+        },
+        { type: 'nearby_nearest', id: 1 },
+        {
+          type: 'way',
+          id: 500,
+          geometry: [
+            { lat: 47.6204, lon: -122.3494 },
+            { lat: 47.6204, lon: -122.3492 },
+            { lat: 47.6206, lon: -122.3492 },
+            { lat: 47.6206, lon: -122.3494 },
+            { lat: 47.6204, lon: -122.3494 },
+          ],
+        },
+        { type: 'nearby_strip', id: 2 },
+        {
+          type: 'way',
+          id: 500,
+          geometry: [
+            { lat: 47.6206, lon: -122.3494 },
+            { lat: 47.6206, lon: -122.3492 },
+          ],
+        },
+        { type: 'relation', id: 600 },
+        {
+          type: 'way',
+          id: 601,
+          geometry: [
+            { lat: 47.622, lon: -122.351 },
+            { lat: 47.622, lon: -122.348 },
+          ],
+        },
+      ],
+    };
+    http = createFetchMock([
+      {
+        method: 'POST',
+        match: (request) => new URL(request.url).origin === 'https://overpass.example',
+        respond: () => Response.json(responseBody),
+      },
+    ]);
+    http.install();
+
+    const omitted = await runToolContract(openstreetmapQueryNearby, QUERY);
+    const explicitFalse = await runToolContract(openstreetmapQueryNearby, {
+      ...QUERY,
+      include_edit_info: false,
+    });
+    const [omittedQl, falseQl] = await Promise.all(
+      http.calls.map(async ({ request }) => new URLSearchParams(await request.text()).get('data')),
+    );
+    expect(falseQl).toBe(omittedQl);
+    expect(omittedQl).toContain('out center tags;');
+    expect(omittedQl).toContain('out bb tags;');
+
+    const withMeta = await runToolContract(openstreetmapQueryNearby, {
+      ...QUERY,
+      include_edit_info: true,
+    });
+    const metaQl = new URLSearchParams(await http.calls[2]!.request.text()).get('data') ?? '';
+    expect(metaQl).toContain('out center meta;');
+    expect(metaQl).toContain('out bb meta;');
+    expect(metaQl).toContain('out ids geom(');
+    expect(metaQl).toContain('out skel;');
+
+    const elements = (withMeta.structuredContent as { elements: Array<Record<string, unknown>> })
+      .elements;
+    expect(elements).toHaveLength(2);
+    expect(elements[0]).toMatchObject({
+      osm_type: 'way',
+      osm_id: 500,
+      distance_meters: 0,
+      last_edited: '2023-11-23T11:28:19Z',
+      version: 5,
+      changeset: 144364939,
+    });
+    expect(elements[0]).not.toHaveProperty('user');
+    expect(elements[0]).not.toHaveProperty('uid');
+    expect(elements[0]).not.toHaveProperty('nodes');
+    expect(elements[1]).toMatchObject({
+      osm_type: 'relation',
+      osm_id: 600,
+      distance_meters: 0,
+      last_edited: '2012-06-15T08:00:00Z',
+    });
+    expect(elements[1]).not.toHaveProperty('version');
+    expect(elements[1]).not.toHaveProperty('changeset');
+    expect(elements[1]).not.toHaveProperty('members');
+
+    const text = textOf(withMeta.content);
+    expect(text).toContain('**Distance:** 0 m');
+    expect(text).toContain('**Last edited:** 2023-11-23T11:28:19Z');
+    expect(text).toContain('**Version:** 5');
+    expect(text).toContain('**Changeset:** 144364939');
+    expect(text).toContain('**Last edited:** 2012-06-15T08:00:00Z');
+    expect(text).not.toContain('mapper_a');
+    expect(JSON.stringify(explicitFalse.content)).toBe(JSON.stringify(omitted.content));
+  });
+
+  it('remaps query_unsupported on an endpoint without metadata', async () => {
+    const noMetaBody = JSON.stringify({
+      version: 0.6,
+      elements: [],
+      remark:
+        'runtime error: open64: 2 No such file or directory /db/nodes_meta.bin. Tried to use meta file but no meta files available on this instance.',
+    });
+    http = createFetchMock([
+      {
+        method: 'POST',
+        match: (request) => new URL(request.url).origin === 'https://overpass.example',
+        respond: () => new Response(noMetaBody, { status: 200 }),
+      },
+    ]);
+    http.install();
+
+    const err = await wireError(
+      openstreetmapQueryNearby,
+      { ...QUERY, include_edit_info: true },
+      { tenantId: 'test' },
+    );
+    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(err.data).toMatchObject({ reason: 'query_unsupported', retryable: false });
+    expect(err.data.recovery?.hint).toContain('include_edit_info');
+    expect(err.text).toContain('(reason query_unsupported · not retryable');
+  });
+
+  it('escapes hostile last_edited text in format()', () => {
+    const hostile = '2024-01-01 # heading *emph* [x](https://evil.example)';
+    const blocks = openstreetmapQueryNearby.format!({
+      elements: [
+        {
+          osm_type: 'node',
+          osm_id: 1,
+          distance_meters: 10,
+          last_edited: hostile,
+          version: 1,
+          changeset: 2,
+          tags: { amenity: 'cafe' },
+        },
+      ],
+      attribution: 'Data © OpenStreetMap contributors, ODbL 1.0',
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('\\*emph\\*');
+    expect(text).not.toMatch(/(?<!\\)\]\(/);
+    expect(markdownText(text)).toContain(`Last edited: ${hostile}`);
+  });
+
+  it('rejects non-boolean include_edit_info at the schema before hitting Overpass', async () => {
+    http = createFetchMock([]);
+    http.install();
+    const result = await runToolContract(openstreetmapQueryNearby, {
+      ...QUERY,
+      include_edit_info: 'yes',
+    } as never);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('keeps meta and stripping intact across center-only 64 MiB fallback, uncontained fallback, and antimeridian supplement', async () => {
+    const READ_CEILING = 64 * 1024 * 1024;
+    const OFF_BODY =
+      '<p><strong>Error</strong>: runtime error: The dispatcher (i.e. the database management system) is turned off.</p>';
+    const antimeridianQuery = {
+      lat: 0,
+      lon: 179.99,
+      radius_meters: 5000,
+      tag_key: 'leisure',
+      tag_value: 'park',
+      element_types: ['way' as const],
+      include_edit_info: true,
+    };
+    const fallbackBody = {
+      version: 0.6,
+      osm3s: { timestamp_osm_base: '2026-12-20T00:00:00Z' },
+      elements: [
+        {
+          type: 'way',
+          id: 701,
+          center: { lat: 0, lon: 179.995 },
+          timestamp: '2025-01-02T03:04:05Z',
+          version: 4,
+          changeset: 200000001,
+          user: 'alice',
+          uid: 10,
+          nodes: [1, 2, 3],
+          tags: { leisure: 'park', name: 'Native Park' },
+        },
+        { type: 'nearby_extra', id: 1 },
+        {
+          type: 'way',
+          id: 702,
+          center: { lat: 0, lon: -179.995 },
+          timestamp: '2020-07-08T09:10:11Z',
+          version: 2,
+          changeset: 100000002,
+          user: 'bob',
+          uid: 20,
+          nodes: [4, 5, 6],
+          tags: { leisure: 'park', name: 'Cross-Date-Line Park' },
+        },
+      ],
+    };
+    let step = 0;
+    http = createFetchMock([
+      {
+        method: 'POST',
+        match: (request) => new URL(request.url).origin === 'https://overpass.example',
+        respond: () => {
+          step++;
+          if (step === 1) {
+            // Geometry query exceeds 64 MiB -> falls back to center-only query.
+            return new Response('{}', {
+              status: 200,
+              headers: { 'content-length': String(READ_CEILING + 1) },
+            });
+          }
+          if (step === 2) {
+            // Center-only query hits area dispatcher refusal -> falls back to uncontained center query.
+            return new Response(OFF_BODY, { status: 504 });
+          }
+          return Response.json(fallbackBody);
+        },
+      },
+    ]);
+    http.install();
+
+    const result = await runToolContract(openstreetmapQueryNearby, antimeridianQuery);
+    expect(result.isError).not.toBe(true);
+    expect(http.calls).toHaveLength(3);
+    const qls = await Promise.all(
+      http.calls.map(
+        async ({ request }) => new URLSearchParams(await request.text()).get('data') ?? '',
+      ),
+    );
+    // All three queries print meta on both native and extra halves.
+    for (const ql of qls) {
+      expect(ql.match(/out center meta;/g)).toHaveLength(2);
+      expect(ql).not.toContain('out center tags;');
+    }
+    expect(qls[2]).not.toContain('is_in(');
+
+    const structured = result.structuredContent as {
+      elements: Array<Record<string, unknown>>;
+      notice?: string;
+    };
+    expect(structured.elements).toHaveLength(2);
+    expect(structured.elements[0]).toMatchObject({
+      osm_id: 701,
+      last_edited: '2025-01-02T03:04:05Z',
+      version: 4,
+      changeset: 200000001,
+    });
+    expect(structured.elements[1]).toMatchObject({
+      osm_id: 702,
+      last_edited: '2020-07-08T09:10:11Z',
+      version: 2,
+      changeset: 100000002,
+    });
+    for (const el of structured.elements) {
+      expect(el).not.toHaveProperty('nodes');
+      expect(el).not.toHaveProperty('user');
+      expect(el).not.toHaveProperty('uid');
+    }
+    expect(structured.notice).toContain('bounding-box center');
+    expect(structured.notice).toContain('Areas containing the point were not checked');
   });
 });

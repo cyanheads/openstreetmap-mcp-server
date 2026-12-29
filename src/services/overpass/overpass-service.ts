@@ -3,6 +3,7 @@
  * @module services/overpass/overpass-service
  */
 
+import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
@@ -24,6 +25,7 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
+import { type GeoPath, haversineMeters, nearestMeters, rayParityInside } from '../geo-distance.js';
 import {
   extractOverpassError,
   isAreaDispatcherRefusal,
@@ -44,6 +46,7 @@ import type {
   OverpassElement,
   OverpassLatLon,
   OverpassPoi,
+  OverpassQueryOptions,
   OverpassQueryParams,
   OverpassRankFrom,
   OverpassResponse,
@@ -641,6 +644,35 @@ function tagClause({ tagKey, tagValue, match }: OverpassTagFilter): string {
  */
 const BOUNDARY_TAG_KEYS = ['name', 'boundary', 'admin_level'] as const;
 
+/** Separator element `buildAreaQuery` prints ahead of crossing way/relation ids (#160). */
+const CROSSING_PRINT = 'area_crossing';
+
+/**
+ * Strips `nodes`, `members`, `user`, and `uid` from one Overpass element (#166): `out meta`
+ * carries `body` (way nodes, relation members) and contributor attribution that convenience tools
+ * never expose and should neither retain in cache nor let bloat past `CACHE_MAX_BYTES`.
+ */
+function stripElementEditExtras(element: OverpassElement): OverpassElement {
+  if (
+    !('nodes' in element) &&
+    !('members' in element) &&
+    !('user' in element) &&
+    !('uid' in element)
+  ) {
+    return element;
+  }
+  const { nodes: _n, members: _m, user: _u, uid: _uid, ...rest } = element;
+  return rest;
+}
+
+/** Returns `result` with `nodes`, `members`, `user`, and `uid` stripped from every element. */
+function stripEditExtrasFrom(result: OverpassResult): OverpassResult {
+  return {
+    ...result,
+    elements: result.elements.map(stripElementEditExtras),
+  };
+}
+
 /** One configured Overpass endpoint and its own concurrent slots (#92). */
 interface OverpassEndpoint {
   /** Takes new calls: the first entry, and every later entry sized with `|N`. */
@@ -1095,21 +1127,7 @@ export function endpointScrubber(urls: readonly string[]): (text: string) => str
   };
 }
 
-/**
- * Great-circle distance in meters between two WGS84 coordinates (haversine).
- * Accurate to well within a meter at the ≤50km radius this server supports —
- * no need for geodesic (Vincenty) precision.
- */
-export function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const earthRadiusMeters = 6_371_000;
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const h =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return 2 * earthRadiusMeters * Math.asin(Math.sqrt(h));
-}
+export { haversineMeters };
 
 /**
  * The element types of the `make` separators the around query prints between its prints
@@ -1198,14 +1216,6 @@ function northStrip(lat: number, lon: number): Bounds {
   };
 }
 
-/** A longitude offset folded into (-180, 180], so a feature across the antimeridian stays near. */
-function lonOffset(lon: number, from: number): number {
-  const delta = (((lon - from) % 360) + 360) % 360;
-  return delta > 180 ? delta - 360 : delta;
-}
-
-type Path = (OverpassLatLon | null)[];
-
 /**
  * One geometry print of the around query, as vertex runs keyed `type/id`. A way printed on
  * its own is its own run. Each relation prints as a bare header, then its member ways and
@@ -1213,9 +1223,9 @@ type Path = (OverpassLatLon | null)[];
  * one-point run. Ways print before the first header, so a way that is also a member is read
  * both ways.
  */
-function readGeometryPrint(elements: OverpassElement[]): Map<string, Path[]> {
-  const paths = new Map<string, Path[]>();
-  let relation: Path[] | undefined;
+function readGeometryPrint(elements: OverpassElement[]): Map<string, GeoPath[]> {
+  const paths = new Map<string, GeoPath[]>();
+  let relation: GeoPath[] | undefined;
   for (const el of elements) {
     if (el.type === 'relation') {
       relation = [];
@@ -1233,63 +1243,6 @@ function readGeometryPrint(elements: OverpassElement[]): Map<string, Path[]> {
     else paths.set(`${el.type}/${el.id}`, [path]);
   }
   return paths;
-}
-
-/** Each pair of adjacent printed vertices: a real segment, since a clip nulls whole segments. */
-function* segmentsOf(paths: Path[]): Generator<[OverpassLatLon, OverpassLatLon]> {
-  for (const path of paths) {
-    for (let i = 0; i + 1 < path.length; i++) {
-      const [a, b] = [path[i], path[i + 1]];
-      if (a && b) yield [a, b];
-    }
-  }
-}
-
-/**
- * Great-circle meters from `point` to the nearest printed vertex or segment, undefined when
- * nothing printed. Each segment's nearest point is located in an equirectangular plane around
- * `point` and measured with haversine, so the plane's scale error only moves the point along the
- * segment: the distance is never below the true one, and exceeds it by a few metres at most, near
- * a pole. A segment more than 180° of longitude long relative to `point` lies on the far side
- * of the globe and is skipped; its ends still count.
- */
-function nearestMeters(paths: Path[], point: OverpassLatLon): number | undefined {
-  const xScale = Math.cos((point.lat * Math.PI) / 180);
-  let best: number | undefined;
-  const consider = (lat: number, lon: number) => {
-    const meters = haversineMeters(point.lat, point.lon, lat, lon);
-    if (best === undefined || meters < best) best = meters;
-  };
-  for (const vertex of paths.flat()) if (vertex) consider(vertex.lat, vertex.lon);
-  for (const [a, b] of segmentsOf(paths)) {
-    const ax = lonOffset(a.lon, point.lon);
-    const bx = lonOffset(b.lon, point.lon);
-    if (Math.abs(bx - ax) > 180) continue;
-    const [px, py] = [ax * xScale, a.lat - point.lat];
-    const [dx, dy] = [(bx - ax) * xScale, b.lat - a.lat];
-    const lengthSquared = dx * dx + dy * dy;
-    if (lengthSquared === 0) continue;
-    const t = Math.min(1, Math.max(0, -(px * dx + py * dy) / lengthSquared));
-    consider(a.lat + t * (b.lat - a.lat), point.lon + ax + t * (bx - ax));
-  }
-  return best;
-}
-
-/**
- * Whether the northward ray from `point` crosses the printed segments an odd number of times.
- * A vertex on the point's meridian counts as west of it, so a ray through a vertex crosses
- * the two segments meeting there once or not at all, as the polygon's shape decides.
- */
-function rayParityInside(paths: Path[], point: OverpassLatLon): boolean {
-  let crossings = 0;
-  for (const [a, b] of segmentsOf(paths)) {
-    const ax = lonOffset(a.lon, point.lon);
-    const bx = lonOffset(b.lon, point.lon);
-    if (ax > 0 === bx > 0 || Math.abs(bx - ax) > 180) continue;
-    const crossingLat = a.lat + ((0 - ax) * (b.lat - a.lat)) / (bx - ax);
-    if (crossingLat > point.lat) crossings++;
-  }
-  return crossings % 2 === 1;
 }
 
 /**
@@ -1524,12 +1477,14 @@ export class OverpassService {
   }
 
   /**
-   * A ranked result is cached under a key of its own: it holds the records alone, so the
-   * same query text run unranked must not be served from it.
+   * Ranked and stripped convenience results each hold their own cache partition: a ranked entry
+   * holds the records alone (no geometry prints), and a stripped entry omits `nodes`, `members`,
+   * `user`, and `uid` (#166), so an unranked or raw query of the same text must never be served
+   * from them.
    */
-  private buildCacheKey(query: string, ranked: boolean): string {
+  private buildCacheKey(query: string, ranked: boolean, stripEditExtras = false): string {
     const hash = createHash('sha256').update(query).digest('hex').slice(0, 16);
-    return ranked ? `overpass/nearest/${hash}` : `overpass/${hash}`;
+    return `overpass${ranked ? '/nearest' : ''}${stripEditExtras ? '/stripped' : ''}/${hash}`;
   }
 
   /**
@@ -1576,10 +1531,16 @@ export class OverpassService {
     const select = (filter: string) =>
       params.elementTypes.map((t) => `  ${t}${tagFilter}${filter};`);
     const relations = params.elementTypes.includes('relation');
+    const verbosity = params.includeEditInfo ? 'meta' : 'tags';
     const print = (set: string) =>
       relations
-        ? [`(node.${set};way.${set};);`, 'out center tags;', `rel.${set};`, 'out bb tags;']
-        : [`.${set} out center tags;`];
+        ? [
+            `(node.${set};way.${set};);`,
+            `out center ${verbosity};`,
+            `rel.${set};`,
+            `out bb ${verbosity};`,
+          ]
+        : [`.${set} out center ${verbosity};`];
     const head = [
       `[out:json][timeout:${params.timeoutSeconds}][maxsize:${OVERPASS_QL_DEFAULT_MAXSIZE_BYTES}];`,
       ...(arm ? [`is_in(${arm.lat},${arm.lon})->.inside;`] : []),
@@ -1590,7 +1551,7 @@ export class OverpassService {
     if (!supplement) {
       return relations
         ? [...head, ')->.matched;', ...print('matched')]
-        : [...head, ');', 'out center tags;'];
+        : [...head, ');', `out center ${verbosity};`];
     }
     return [
       ...head,
@@ -1756,6 +1717,38 @@ export class OverpassService {
     const { kind, osmId } = params.areaRef;
     const [settings, ...block] = this.matchBlock(params, '(area.a)');
     const boundaryTags = BOUNDARY_TAG_KEYS.map((key) => `${key}=t["${key}"]`).join(',');
+    const ways = params.elementTypes.includes('way');
+    const relations = params.elementTypes.includes('relation');
+    /**
+     * #160: `(area.a)` matches any way or relation overlapping the boundary, even on a sliver.
+     * When ways or relations are searched, print their crossing subset behind an `area_crossing`
+     * sentinel: any matched way with a node outside `area.a`, or any matched relation with a
+     * direct member way having a node outside `area.a`. Omitted for nodes-only queries.
+     */
+    const crossingBody =
+      ways && relations
+        ? [
+            'rel.matched->.r;way.matched->.mw;way(r.r)->.rw;(.mw;.rw;)->.w;node(w.w)->.n;',
+            '(.n; - node.n(area.a);)->.o;way.w(bn.o)->.ow;(way.mw(bn.o);rel.r(bw.ow););',
+          ]
+        : ways
+          ? ['way.matched->.mw;node(w.mw)->.n;', '(.n; - node.n(area.a);)->.o;way.mw(bn.o);']
+          : relations
+            ? [
+                'rel.matched->.r;way(r.r)->.rw;node(w.rw)->.n;',
+                '(.n; - node.n(area.a);)->.o;way.rw(bn.o)->.ow;rel.r(bw.ow);',
+              ]
+            : [];
+    const crossing =
+      crossingBody.length > 0
+        ? [
+            ...(relations ? [] : ['(._;)->.matched;']),
+            `make ${CROSSING_PRINT};`,
+            'out;',
+            ...crossingBody,
+            'out ids;',
+          ]
+        : [];
     return [
       settings,
       `${kind === 'relation' ? 'rel' : 'way'}(${osmId});map_to_area->.a;`,
@@ -1763,13 +1756,15 @@ export class OverpassService {
       '.a out count;',
       `.a convert scope ::id=id(),${boundaryTags};out;`,
       ...block,
+      ...crossing,
     ].join('\n');
   }
 
   /**
    * Split a `within`-scoped response into whether the boundary resolved, the boundary's own
    * tags and bounds, and the features inside it, dropping the `out count;` sentinel, the
-   * `scope` print, and the bounds print `buildAreaQuery` asked for.
+   * `scope` print, the bounds print `buildAreaQuery` asked for, and the trailing `area_crossing`
+   * id print (#160) — marking matching crossing ways and relations with `extendsOutside: true`.
    *
    * Reads `tags.total` rather than the per-type breakdown: the set holds one area however
    * Overpass types it, and the breakdown files a relation-derived area under `areas` and a
@@ -1777,13 +1772,24 @@ export class OverpassService {
    * string, so empty values are left out of `boundary`.
    *
    * Split by position, never by id: whatever precedes the sentinel is the bounds print (#143),
-   * the boundary element itself, and features come after it, where a feature carrying the
-   * boundary's own id — a city relation matched inside its own area — still counts.
+   * the boundary element itself, features come between the sentinel and `area_crossing` (where a
+   * feature carrying the boundary's own id — a city relation matched inside its own area — still
+   * counts), and everything after `area_crossing` is the crossing-id set alone.
    */
   readAreaScope(elements: OverpassElement[]): OverpassAreaScope {
     const at = elements.findIndex((el) => el.type === 'count');
     // With no sentinel at all, `at + 1` is 0: every element is read as a feature, unresolved.
-    const features = elements.slice(at + 1);
+    const afterSentinel = elements.slice(at + 1);
+    const crossingAt = afterSentinel.findIndex((el) => el.type === CROSSING_PRINT);
+    const features = crossingAt === -1 ? afterSentinel : afterSentinel.slice(0, crossingAt);
+    const crossingIds = new Set<string>();
+    if (crossingAt !== -1) {
+      for (const el of afterSentinel.slice(crossingAt + 1)) {
+        if (el.type === 'way' || el.type === 'relation') {
+          crossingIds.add(`${el.type}/${el.id}`);
+        }
+      }
+    }
     const bounds = at > 0 ? elements[0]?.bounds : undefined;
     const tags = features.find((el) => el.type === 'scope')?.tags;
     const boundary: OverpassAreaScope['boundary'] = {};
@@ -1791,11 +1797,20 @@ export class OverpassService {
       const value = tags?.[key];
       if (value) boundary[key] = value;
     }
+    const matched = features.filter((el) => el.type !== 'scope');
     return {
       resolved: Number(elements[at]?.tags?.total ?? 0) > 0,
       boundary,
       ...(bounds && { bounds }),
-      elements: features.filter((el) => el.type !== 'scope'),
+      elements:
+        crossingIds.size === 0
+          ? matched
+          : matched.map((el) =>
+              (el.type === 'way' || el.type === 'relation') &&
+              crossingIds.has(`${el.type}/${el.id}`)
+                ? { ...el, extendsOutside: true as const }
+                : el,
+            ),
     };
   }
 
@@ -2422,6 +2437,7 @@ export class OverpassService {
     query: string,
     ctx: Context,
     rank: Ranking | undefined,
+    stripEditExtras: boolean,
   ): SharedQuery {
     const callers = new Set<Context>();
     const controller = new AbortController();
@@ -2438,9 +2454,21 @@ export class OverpassService {
             ? rankByCenter(response, rank.point)
             : rankByNearestPoint(response, rank.point);
         // Cached under the key of the query asked for, like a center-only answer, and flagged.
-        const result: OverpassResult = uncontained
+        const flagged: OverpassResult = uncontained
           ? { ...ranked, containmentUnchecked: true }
           : ranked;
+        /**
+         * #166: strip `nodes`, `members`, `user`, and `uid` after ranking and before caching on
+         * convenience calls that requested `out meta`. Measure `CACHE_MAX_BYTES` lazily against
+         * the post-strip size only when the raw wire body crossed the ceiling, so discarded
+         * `nodes`/`members` wire bloat does not falsely skip caching.
+         */
+        const result = stripEditExtras ? stripEditExtrasFrom(flagged) : flagged;
+        const cacheBytes = rank
+          ? undefined
+          : stripEditExtras && bodyBytes > CACHE_MAX_BYTES
+            ? Buffer.byteLength(JSON.stringify(result), 'utf8')
+            : bodyBytes;
         const writer = [...callers].find((caller) => !caller.signal.aborted);
         if (writer) {
           /**
@@ -2451,10 +2479,14 @@ export class OverpassService {
           const writes =
             centerOnly && rank?.centerQuery !== undefined
               ? Promise.all([
-                  this.cacheResult(this.buildCacheKey(rank.centerQuery, true), result, writer),
+                  this.cacheResult(
+                    this.buildCacheKey(rank.centerQuery, true, stripEditExtras),
+                    result,
+                    writer,
+                  ),
                   writer.state.set(cacheKey, CENTER_ONLY, { ttl: CACHE_TTL_SECONDS }),
                 ])
-              : this.cacheResult(cacheKey, result, writer, rank ? undefined : bodyBytes);
+              : this.cacheResult(cacheKey, result, writer, cacheBytes);
           await writes.catch((error: unknown) => {
             if (callers.size === 0) throw error;
             writer.log.warning('Overpass result served but not cached: the cache write failed', {
@@ -2520,6 +2552,7 @@ export class OverpassService {
     query: string,
     ctx: Context,
     rank: Ranking | undefined,
+    stripEditExtras: boolean,
   ): Promise<OverpassResult> {
     /**
      * Checked ahead of the cache read: `ctx.state` is tenant storage and honors
@@ -2530,7 +2563,7 @@ export class OverpassService {
      */
     if (ctx.signal.aborted) throw abortedBeforeSubmission();
 
-    const cacheKey = this.buildCacheKey(query, rank !== undefined);
+    const cacheKey = this.buildCacheKey(query, rank !== undefined, stripEditExtras);
     const cached = await ctx.state.get<OverpassResult | typeof CENTER_ONLY>(cacheKey);
     if (cached !== null && !('centerOnly' in cached)) {
       ctx.log.debug('Overpass cache hit');
@@ -2539,11 +2572,16 @@ export class OverpassService {
     if (cached !== null && rank?.centerQuery !== undefined) {
       ctx.log.debug('Overpass cache hit: the geometry response passed the read ceiling');
       const uncontained = rank.uncontained?.centerQuery;
-      return this.executeQuery(rank.centerQuery, ctx, {
-        point: rank.point,
-        byCenter: true,
-        uncontained: uncontained === undefined ? undefined : { query: uncontained },
-      });
+      return this.executeQuery(
+        rank.centerQuery,
+        ctx,
+        {
+          point: rank.point,
+          byCenter: true,
+          uncontained: uncontained === undefined ? undefined : { query: uncontained },
+        },
+        stripEditExtras,
+      );
     }
     /**
      * Checked again once the read settles: a cancel that landed during it would otherwise
@@ -2556,7 +2594,11 @@ export class OverpassService {
     const key = `${ctx.tenantId}/${cacheKey}`;
     const running = this.sharedQueries.get(key);
     if (running) ctx.log.debug('Overpass query joined an identical one in flight');
-    return this.attach(key, running ?? this.share(key, cacheKey, query, ctx, rank), ctx);
+    return this.attach(
+      key,
+      running ?? this.share(key, cacheKey, query, ctx, rank, stripEditExtras),
+      ctx,
+    );
   }
 
   /**
@@ -2571,8 +2613,16 @@ export class OverpassService {
    * `rankFrom.uncontained`, from {@link buildAroundRankFrom}, is what answers when an endpoint
    * refuses the containment arm's area lookup (#113): its result comes back marked
    * `containmentUnchecked`. Ignored when it is the query itself, which has no arm.
+   *
+   * `options.stripEditExtras` (#166) strips `nodes`, `members`, `user`, and `uid` after ranking
+   * and before caching, under a dedicated cache partition so raw queries never read stripped data.
    */
-  query(ql: string, ctx: Context, rankFrom?: OverpassRankFrom): Promise<OverpassResult> {
+  query(
+    ql: string,
+    ctx: Context,
+    rankFrom?: OverpassRankFrom,
+    options?: OverpassQueryOptions,
+  ): Promise<OverpassResult> {
     ctx.log.info('Overpass query', { queryLength: ql.length });
     return this.executeQuery(
       ql,
@@ -2582,16 +2632,17 @@ export class OverpassService {
         centerQuery: rankFrom.centerQuery === ql ? undefined : rankFrom.centerQuery,
         uncontained: rankFrom.uncontained?.query === ql ? undefined : rankFrom.uncontained,
       },
+      Boolean(options?.stripEditExtras),
     );
   }
 
   /**
    * Normalize Overpass elements into POI-friendly shape.
    *
-   * `area`, `count`, and `scope` elements are dropped rather than mapped: none is an OSM
-   * feature, none carries an `osm_type` the convenience tools advertise, and all are
+   * `area`, `count`, `scope`, and `area_crossing` elements are dropped rather than mapped: none
+   * is an OSM feature, none carries an `osm_type` the convenience tools advertise, and all are
    * reachable in a response — Overpass emits them for an area set, a counted set, or a
-   * `convert`. Dropping them here keeps the counts the tools derive from this result
+   * `convert`/`make`. Dropping them here keeps the counts the tools derive from this result
    * (`totalFound`, paging) measuring features only.
    *
    * `lat`/`lon` are {@link elementPoint}'s, so a way printed without its center, or a relation
@@ -2599,7 +2650,14 @@ export class OverpassService {
    */
   normalizeElements(elements: OverpassElement[]): OverpassPoi[] {
     return elements.flatMap((el) => {
-      if (el.type === 'area' || el.type === 'count' || el.type === 'scope') return [];
+      if (
+        el.type === 'area' ||
+        el.type === 'count' ||
+        el.type === 'scope' ||
+        el.type === 'area_crossing'
+      ) {
+        return [];
+      }
       const tags = el.tags ?? {};
       return [
         {
@@ -2607,6 +2665,13 @@ export class OverpassService {
           osm_id: el.id,
           ...elementPoint(el),
           ...(el.distanceMeters !== undefined && { distance_meters: el.distanceMeters }),
+          ...(el.type !== 'node' && el.extendsOutside && { extends_outside: true as const }),
+          ...(typeof el.timestamp === 'string' &&
+            el.timestamp.length > 0 && { last_edited: el.timestamp }),
+          ...(typeof el.version === 'number' &&
+            Number.isFinite(el.version) && { version: el.version }),
+          ...(typeof el.changeset === 'number' &&
+            Number.isFinite(el.changeset) && { changeset: el.changeset }),
           ...(tags.name ? { name: tags.name } : {}),
           tags,
         },

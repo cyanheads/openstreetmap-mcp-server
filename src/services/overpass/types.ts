@@ -9,16 +9,17 @@ export type OverpassPoiType = 'node' | 'way' | 'relation';
 /**
  * A single element from an Overpass query response.
  *
- * `area`, `count`, and `scope` are not OSM features. Overpass emits an `area` element for an
- * area set printed with `out ids;` — for a relation-derived area; a way-derived one prints as
- * `type: 'way'` carrying the underlying way's own id — a `count` element for any set
- * printed with `out count;`, and an element of whatever type a `convert` names. The `within`
- * scope on openstreetmap_query_bbox prints a `count` as its boundary-resolution sentinel and
- * a `scope` carrying the boundary's own tags (#117), and a raw query can produce any of them,
- * so all three are members of the union rather than casts at the one place that reads them.
+ * `area`, `count`, `scope`, and `area_crossing` are not OSM features. Overpass emits an `area`
+ * element for an area set printed with `out ids;` — for a relation-derived area; a way-derived
+ * one prints as `type: 'way'` carrying the underlying way's own id — a `count` element for any
+ * set printed with `out count;`, and an element of whatever type a `convert` or `make` names.
+ * The `within` scope on openstreetmap_query_bbox prints a `count` as its boundary-resolution
+ * sentinel, a `scope` carrying the boundary's own tags (#117), and an `area_crossing` sentinel
+ * ahead of crossing way/relation ids (#160), and a raw query can produce any of them, so all
+ * four are members of the union rather than casts at the one place that reads them.
  */
 export type OverpassElement = {
-  type: OverpassPoiType | 'area' | 'count' | 'scope';
+  type: OverpassPoiType | 'area' | 'count' | 'scope' | 'area_crossing';
   id: number;
   lat?: number;
   lon?: number;
@@ -30,6 +31,16 @@ export type OverpassElement = {
    * its own `lat`/`lon` under either.
    */
   bounds?: OverpassBounds;
+  /** ISO 8601 UTC timestamp of the last edit to this object (`out meta`, #166). */
+  timestamp?: string;
+  /** OSM object version number (`out meta`, #166). */
+  version?: number;
+  /** OSM changeset ID of the last edit (`out meta`, #166). */
+  changeset?: number;
+  /** OSM contributor username (`out meta`); stripped on convenience queries before caching (#166). */
+  user?: string;
+  /** OSM contributor numeric user ID (`out meta`); stripped on convenience queries before caching (#166). */
+  uid?: number;
   tags?: Record<string, string>;
   nodes?: number[];
   members?: unknown[];
@@ -45,6 +56,12 @@ export type OverpassElement = {
    * `bounds`. Never sent by Overpass: `OverpassService.query` sets it when asked to rank (#103).
    */
   distanceMeters?: number;
+  /**
+   * Set on a `within`-scoped way or relation that has at least one node outside the boundary.
+   * Never sent by Overpass: `OverpassService.readAreaScope` sets it from the trailing
+   * `area_crossing` id print (#160).
+   */
+  extendsOutside?: true;
 };
 
 /** A WGS84 coordinate as Overpass prints it. */
@@ -115,8 +132,26 @@ export type OverpassPoi = {
   lon?: number;
   /** Unrounded {@link OverpassElement.distanceMeters}, present only on a ranked result. */
   distance_meters?: number;
+  /** Set on a `within` way or relation that extends outside the boundary (#160). */
+  extends_outside?: true;
+  /** ISO 8601 UTC timestamp of the last edit to this object, when requested (#166). */
+  last_edited?: string;
+  /** OSM object version number, when requested (#166). */
+  version?: number;
+  /** OSM changeset ID of the last edit, when requested (#166). */
+  changeset?: number;
   name?: string;
   tags: Record<string, string>;
+};
+
+/** Options for `OverpassService.query` beyond distance ranking (#166). */
+export type OverpassQueryOptions = {
+  /**
+   * Strip `nodes`, `members`, `user`, and `uid` from elements after ranking and before caching,
+   * partitioning the cache and in-flight keys from raw queries (#166). Set by convenience tools
+   * when `include_edit_info` is enabled; never set by `openstreetmap_query_raw`.
+   */
+  stripEditExtras?: boolean;
 };
 
 /**
@@ -138,6 +173,8 @@ export type OverpassQueryParams = OverpassTagFilter & {
   filters?: OverpassTagFilter[] | undefined;
   elementTypes: OverpassPoiType[];
   timeoutSeconds: number;
+  /** Print `out center meta;` / `out bb meta;` instead of `tags` to include edit info (#166). */
+  includeEditInfo?: boolean | undefined;
 };
 
 /** Parameters for the around-radius query builder. */

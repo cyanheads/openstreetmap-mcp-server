@@ -19,6 +19,7 @@ import type {
   OverpassRankFrom,
   OverpassResponse,
 } from '@/services/overpass/types.js';
+import { contentText } from '../helpers/content.js';
 import { commonmark, markdownText } from '../helpers/markdown.js';
 
 // --- service mocks -------------------------------------------------------
@@ -35,7 +36,10 @@ vi.mock('@/services/nominatim/nominatim-service.js', () => ({
   }),
 }));
 
-const mockOverpassQuery = vi.fn<(ql: string, ctx: unknown) => Promise<OverpassResponse>>();
+const mockOverpassQuery =
+  vi.fn<
+    (ql: string, ctx: unknown, rankFrom?: unknown, options?: unknown) => Promise<OverpassResponse>
+  >();
 const mockBuildAroundQuery = vi.fn<() => string>(() => '[out:json]');
 const mockBuildBboxQuery = vi.fn<() => string>(() => '[out:json]');
 const mockNormalizeElements = vi.fn<(els: OverpassElement[]) => OverpassPoi[]>(() => []);
@@ -113,12 +117,15 @@ describe('secret / env leakage', () => {
 
   it('geocode output does not contain env var names or values', async () => {
     const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapSearchPlaces.errors });
-    const input = openstreetmapSearchPlaces.input.parse({ query: 'Seattle' });
+    const input = openstreetmapSearchPlaces.input.parse({
+      query: 'Seattle',
+      namedetails: true,
+    });
     const result = await openstreetmapSearchPlaces.handler(input, ctx);
     // Enrichment is merged into structuredContent and mirrored into content[], so the
     // tag-selection caveat is part of the response surface, not a side channel. This tool
-    // writes it on every success; the reverse and lookup checks below request extratags,
-    // which is what triggers it there.
+    // writes it on every success; the reverse and lookup checks below request extratags
+    // and namedetails, which trigger it there.
     const text = JSON.stringify({ ...result, ...getEnrichment(ctx) });
     expect(text).not.toMatch(/API_KEY/i);
     expect(text).not.toMatch(/OSM_NOMINATIM/i);
@@ -131,6 +138,7 @@ describe('secret / env leakage', () => {
       lat: 47.6,
       lon: -122.3,
       extratags: true,
+      namedetails: true,
     });
     const result = await openstreetmapReverseGeocode.handler(input, ctx);
     const text = JSON.stringify({ ...result, ...getEnrichment(ctx) });
@@ -143,6 +151,7 @@ describe('secret / env leakage', () => {
     const input = openstreetmapLookupObjects.input.parse({
       osm_ids: ['N240109189'],
       extratags: true,
+      namedetails: true,
     });
     const result = await openstreetmapLookupObjects.handler(input, ctx);
     const text = JSON.stringify({ ...result, ...getEnrichment(ctx) });
@@ -728,6 +737,12 @@ describe('bounds that still reject (#105)', () => {
     [openstreetmapReverseGeocode, { lat: 91, lon: 0 }, 'lat', 'too_big'],
     [openstreetmapReverseGeocode, { lat: 47.6, lon: -122.3, zoom: 19 }, 'zoom', 'too_big'],
     [openstreetmapReverseGeocode, { lat: 47.6, lon: -122.3, zoom: 2 }, 'zoom', 'too_small'],
+    [
+      openstreetmapLookupObjects,
+      { osm_ids: ['N1'], geometry_tolerance_meters: -1 },
+      'geometry_tolerance_meters',
+      'too_small',
+    ],
     [openstreetmapQueryRaw, { ...RAW, max_element_bytes: 999 }, 'max_element_bytes', 'too_small'],
   ] as const;
 
@@ -809,28 +824,29 @@ describe('markdown injection — content[] rendering (#61)', () => {
       address: { road: value },
       boundingbox: [47.6, 47.7, -122.4, -122.3] as [number, number, number, number],
       extratags: { [value]: value },
+      namedetails: { [value]: value },
     };
     const poi = {
       osm_type: 'node' as const,
       osm_id: 1,
       lat: 47.6,
       lon: -122.3,
+      last_edited: value,
       name: value,
       tags: { [value]: value },
     };
     const attribution = 'Data © OpenStreetMap contributors, ODbL 1.0';
-    const textOf = (blocks: unknown[]) => (blocks[0] as { text: string }).text;
 
     return [
       {
         tool: 'openstreetmap_search_places',
-        text: textOf(
+        text: contentText(
           openstreetmapSearchPlaces.format!({ results: [place], total: 1, attribution }),
         ),
       },
       {
         tool: 'openstreetmap_lookup_objects',
-        text: textOf(
+        text: contentText(
           openstreetmapLookupObjects.format!({
             results: [place],
             not_found: [],
@@ -841,11 +857,11 @@ describe('markdown injection — content[] rendering (#61)', () => {
       },
       {
         tool: 'openstreetmap_reverse_geocode',
-        text: textOf(openstreetmapReverseGeocode.format!({ result: place, attribution })),
+        text: contentText(openstreetmapReverseGeocode.format!({ result: place, attribution })),
       },
       {
         tool: 'openstreetmap_query_nearby',
-        text: textOf(
+        text: contentText(
           openstreetmapQueryNearby.format!({
             elements: [{ ...poi, distance_meters: 12 }],
             attribution,
@@ -854,11 +870,16 @@ describe('markdown injection — content[] rendering (#61)', () => {
       },
       {
         tool: 'openstreetmap_query_bbox',
-        text: textOf(openstreetmapQueryBbox.format!({ elements: [poi], attribution })),
+        text: contentText(
+          openstreetmapQueryBbox.format!({
+            elements: [{ ...poi, extends_outside: true }],
+            attribution,
+          }),
+        ),
       },
       {
         tool: 'openstreetmap_query_raw',
-        text: textOf(
+        text: contentText(
           openstreetmapQueryRaw.format!({
             elements: [
               {
@@ -965,6 +986,73 @@ describe('markdown injection — content[] rendering (#61)', () => {
         });
       });
     }
+
+    it('escapes leading-underscore namedetails keys such as _place_name:ja without em_open (#161)', () => {
+      const place = {
+        place_id: 1,
+        lat: 47.6,
+        lon: -122.3,
+        display_name: 'Seattle, WA',
+        namedetails: { '_place_name:ja': 'シアトル', '_place_name:en': 'Seattle' },
+      };
+      const attribution = 'Data © OpenStreetMap contributors, ODbL 1.0';
+      const outputs = [
+        contentText(openstreetmapSearchPlaces.format!({ results: [place], total: 1, attribution })),
+        contentText(openstreetmapReverseGeocode.format!({ result: place, attribution })),
+        contentText(
+          openstreetmapLookupObjects.format!({
+            results: [place],
+            not_found: [],
+            total: 1,
+            attribution,
+          }),
+        ),
+      ];
+      for (const text of outputs) {
+        // Check only the body lines (excluding the trailing `*attribution*` emphasis line).
+        const body = text.slice(0, text.lastIndexOf(`\n*${attribution}*`));
+        const inlineTokens = commonmark.parse(body, {}).flatMap((token) => token.children ?? []);
+        expect(inlineTokens.filter((token) => token.type === 'em_open')).toHaveLength(0);
+        expect(markdownText(body)).toContain('_place_name:ja: シアトル, _place_name:en: Seattle');
+      }
+    });
+
+    it('renders hostile text inside lookup_objects geometry as a single inert code_inline span (#165)', async () => {
+      const hostileGeo = {
+        type: 'Point',
+        coordinates: [-122.3, 47.6],
+        note: '``[evil](https://evil.example) *em* <script>alert(1)</script> # H1\nline2``',
+      };
+      mockNominatimLookup.mockReset().mockResolvedValue([{ ...minimalPlace, geojson: hostileGeo }]);
+
+      const result = await runToolContract(openstreetmapLookupObjects, {
+        osm_ids: ['N1'],
+        geometry_tolerance_meters: 10,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(
+        (result.structuredContent as { results: { geometry?: unknown }[] }).results[0]?.geometry,
+      ).toEqual(hostileGeo);
+
+      const text = contentText(result.content);
+      const geometryLine = text.split('\n').find((line) => line.startsWith('**Geometry:** ')) ?? '';
+      expect(geometryLine).not.toBe('');
+      const inlineTokens = commonmark
+        .parse(geometryLine, {})
+        .flatMap((token) => token.children ?? []);
+      const codeTokens = inlineTokens.filter((token) => token.type === 'code_inline');
+      expect(codeTokens).toHaveLength(1);
+      expect(codeTokens[0]?.content).toBe(JSON.stringify(hostileGeo));
+      expect(
+        inlineTokens.filter(
+          (token) =>
+            token.type === 'link_open' || token.type === 'html_inline' || token.type === 'em_open',
+        ),
+      ).toHaveLength(0);
+      const html = commonmark.render(geometryLine);
+      expect(html).not.toContain('<script>');
+      expect(html).not.toContain('<a ');
+    });
   });
 
   /**
@@ -981,12 +1069,14 @@ describe('markdown injection — content[] rendering (#61)', () => {
       name: HOSTILE,
       address: { road: HOSTILE },
       extratags: { [HOSTILE]: HOSTILE },
+      namedetails: { [HOSTILE]: HOSTILE },
     };
     const hostilePoi: OverpassPoi = {
       osm_type: 'node',
       osm_id: 1,
       lat: 47.6,
       lon: -122.3,
+      last_edited: HOSTILE,
       name: HOSTILE,
       tags: { name: HOSTILE, [HOSTILE]: HOSTILE },
     };
@@ -1007,13 +1097,14 @@ describe('markdown injection — content[] rendering (#61)', () => {
     it('openstreetmap_search_places', async () => {
       const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapSearchPlaces.errors });
       const result = await openstreetmapSearchPlaces.handler(
-        openstreetmapSearchPlaces.input.parse({ query: 'x', extratags: true }),
+        openstreetmapSearchPlaces.input.parse({ query: 'x', extratags: true, namedetails: true }),
         ctx,
       );
       expect(result.results[0]!.display_name).toBe(HOSTILE);
       expect(result.results[0]!.name).toBe(HOSTILE);
       expect(result.results[0]!.address).toEqual({ road: HOSTILE });
       expect(result.results[0]!.extratags).toEqual({ [HOSTILE]: HOSTILE });
+      expect(result.results[0]!.namedetails).toEqual({ [HOSTILE]: HOSTILE });
     });
 
     it('openstreetmap_reverse_geocode', async () => {
@@ -1022,11 +1113,17 @@ describe('markdown injection — content[] rendering (#61)', () => {
         errors: openstreetmapReverseGeocode.errors,
       });
       const result = await openstreetmapReverseGeocode.handler(
-        openstreetmapReverseGeocode.input.parse({ lat: 47.6, lon: -122.3, extratags: true }),
+        openstreetmapReverseGeocode.input.parse({
+          lat: 47.6,
+          lon: -122.3,
+          extratags: true,
+          namedetails: true,
+        }),
         ctx,
       );
       expect(result.result.display_name).toBe(HOSTILE);
       expect(result.result.extratags).toEqual({ [HOSTILE]: HOSTILE });
+      expect(result.result.namedetails).toEqual({ [HOSTILE]: HOSTILE });
     });
 
     it('openstreetmap_lookup_objects', async () => {
@@ -1035,19 +1132,31 @@ describe('markdown injection — content[] rendering (#61)', () => {
         errors: openstreetmapLookupObjects.errors,
       });
       const result = await openstreetmapLookupObjects.handler(
-        openstreetmapLookupObjects.input.parse({ osm_ids: ['N1'], extratags: true }),
+        openstreetmapLookupObjects.input.parse({
+          osm_ids: ['N1'],
+          extratags: true,
+          namedetails: true,
+        }),
         ctx,
       );
       expect(result.results[0]!.display_name).toBe(HOSTILE);
+      expect(result.results[0]!.extratags).toEqual({ [HOSTILE]: HOSTILE });
+      expect(result.results[0]!.namedetails).toEqual({ [HOSTILE]: HOSTILE });
     });
 
     it('openstreetmap_query_nearby', async () => {
       const ctx = createMockContext({ tenantId: 'test', errors: openstreetmapQueryNearby.errors });
       const result = await openstreetmapQueryNearby.handler(
-        openstreetmapQueryNearby.input.parse({ lat: 47.6, lon: -122.3, amenity: 'cafe' }),
+        openstreetmapQueryNearby.input.parse({
+          lat: 47.6,
+          lon: -122.3,
+          amenity: 'cafe',
+          include_edit_info: true,
+        }),
         ctx,
       );
       expect(result.elements[0]!.name).toBe(HOSTILE);
+      expect(result.elements[0]!.last_edited).toBe(HOSTILE);
       expect(result.elements[0]!.tags).toEqual({ name: HOSTILE, [HOSTILE]: HOSTILE });
     });
 
@@ -1060,10 +1169,12 @@ describe('markdown injection — content[] rendering (#61)', () => {
           north: 47.7,
           east: -122.2,
           amenity: 'cafe',
+          include_edit_info: true,
         }),
         ctx,
       );
       expect(result.elements[0]!.name).toBe(HOSTILE);
+      expect(result.elements[0]!.last_edited).toBe(HOSTILE);
       expect(result.elements[0]!.tags).toEqual({ name: HOSTILE, [HOSTILE]: HOSTILE });
     });
 

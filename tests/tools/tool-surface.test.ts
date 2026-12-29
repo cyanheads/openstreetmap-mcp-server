@@ -730,9 +730,22 @@ describe('advertised search-mode requirement', () => {
  * each): `filters` and `invalid_tag`'s `when` stating the per-context metacharacter rules
  * (`" \ [ ] ; ( )` in keys; `" \` in exact values; `" \ ;` in `list_item` values). #154 and #155
  * add 0 B to the advertised schema.
+ *
+ * Re-measured at 70,602 B (+6,554 B) for #156, #159, #160, #161, #162, #163, #164, #165, and #166
+ * (#158 adds 0 B to the advertised schema): #161 adds `namedetails` input/output and honest
+ * `extratags`/`tagSelectionCaveat` subset wording across all three Nominatim tools; #163 adds
+ * `"in"` category phrasing guidance on `openstreetmap_search_places` `query`; #164 adds
+ * `distance_meters` (~11 m tolerance) to `openstreetmap_reverse_geocode`; #165 adds
+ * `geometry_tolerance_meters` input and `geometry` output to `openstreetmap_lookup_objects`; #159
+ * adds `openstreetmap_search_places` guidance to `openstreetmap_query_nearby` `lat`/`lon`; #156
+ * updates blank-value key-existence wording on `openstreetmap_query_nearby` and
+ * `openstreetmap_query_bbox`; #162 notes everyday `amenity` terms in their `notice` descriptions;
+ * #160 adds `extends_outside` and overlap/crossing wording to `openstreetmap_query_bbox`; and #166
+ * adds `include_edit_info`, `last_edited`/`version`/`changeset`, and `query_unsupported` to both
+ * convenience Overpass tools.
  */
 describe('advertised catalog budget', () => {
-  const ADVERTISED_TEXT_CEILING_BYTES = 64_048;
+  const ADVERTISED_TEXT_CEILING_BYTES = 70_631;
 
   const definitions = [
     openstreetmapSearchPlaces,
@@ -830,6 +843,22 @@ describe('advertised facts held by prior decisions', () => {
     >;
   }
 
+  type OutputSchemaNode = {
+    type?: string;
+    description?: string;
+    required?: string[];
+    properties?: Record<string, OutputSchemaNode>;
+    items?: OutputSchemaNode;
+  };
+
+  /** A tool's emitted output JSON Schema (`io: 'output'`), typed for property assertions. */
+  function outputJsonSchema(definition: (typeof allTools)[number]): OutputSchemaNode {
+    return z.toJSONSchema(definition.output as z.ZodType, {
+      target: SDK_TARGET,
+      io: 'output',
+    }) as OutputSchemaNode;
+  }
+
   /**
    * Every `extratags` description in the three Nominatim tools' emitted output schemas.
    * Walked rather than indexed: the field sits under `results[].extratags` on two tools and
@@ -879,12 +908,25 @@ describe('advertised facts held by prior decisions', () => {
     }
   });
 
-  it('#52: the caveat field states its own emission condition, which differs per tool', () => {
+  it('#52/#161: the caveat field states its own emission condition, which differs per tool', () => {
     expect(caveatDescription(openstreetmapSearchPlaces)).toContain(
       'Present on every successful response.',
     );
     for (const definition of [openstreetmapReverseGeocode, openstreetmapLookupObjects]) {
-      expect(caveatDescription(definition)).toContain('Present when extratags was requested.');
+      expect(caveatDescription(definition)).toContain(
+        'Present when extratags or namedetails was requested.',
+      );
+    }
+  });
+
+  it('#161: every tagSelectionCaveat field states honest tag-subset semantics', () => {
+    for (const definition of nominatimTools) {
+      const description = caveatDescription(definition);
+      expect(description).not.toMatch(/an absent (attribute )?tag describes/i);
+      expect(description).toContain('namedetails');
+      expect(description).toContain('address/main fields');
+      expect(description).toContain('unimported keys');
+      expect(description).toContain('openstreetmap_query_raw');
     }
   });
 
@@ -896,9 +938,107 @@ describe('advertised facts held by prior decisions', () => {
     }
   });
 
-  it('#52: every extratags output field states the absence semantics', () => {
+  it('#52/#161: every extratags output field states honest subset and absence semantics', () => {
     for (const description of extratagsOutputDescriptions()) {
-      expect(description).toContain('an absent tag describes this object, not OpenStreetMap');
+      expect(description).not.toMatch(/an absent (attribute )?tag describes/i);
+      expect(description).toContain('namedetails');
+      expect(description).toContain('address/primary tags');
+      expect(description).toContain('unimported keys');
+      expect(description).toContain('openstreetmap_query_raw');
+    }
+  });
+
+  it('#161: all three Nominatim tools advertise namedetails input and output', () => {
+    for (const definition of nominatimTools) {
+      const inputProps = advertisedInputSchema(definition.input).properties as Record<
+        string,
+        { type?: string; default?: unknown; description?: string }
+      >;
+      expect(inputProps.namedetails).toMatchObject({ type: 'boolean', default: false });
+      expect(inputProps.namedetails?.description).toContain('extratags');
+
+      const outSchema = outputJsonSchema(definition);
+      const itemProps =
+        outSchema.properties?.result?.properties ??
+        outSchema.properties?.results?.items?.properties;
+      expect(itemProps?.namedetails?.type).toBe('object');
+      expect(itemProps?.namedetails?.description).toContain('openstreetmap_query_raw');
+    }
+  });
+
+  it('#163: search_places query description covers "in" category phrasing and hierarchy rules', () => {
+    const queryDescription = searchInputProperties().query?.description ?? '';
+    for (const phrase of [
+      '"pharmacy in Seattle"',
+      'best-ranked',
+      'openstreetmap_query_bbox',
+      'within',
+      'Beinecke Library, New Haven',
+    ]) {
+      expect(queryDescription).toContain(phrase);
+    }
+  });
+
+  it('#164: reverse_geocode advertises distance_meters and its ~11 m simplification tolerance', () => {
+    expect(openstreetmapReverseGeocode.description).toContain('distance_meters');
+    expect(openstreetmapReverseGeocode.description).toContain('~11 m');
+    const outSchema = outputJsonSchema(openstreetmapReverseGeocode);
+    expect(outSchema.properties?.result?.properties?.distance_meters?.type).toBe('number');
+    expect(outSchema.properties?.result?.properties?.distance_meters?.description).toContain(
+      '~11 m',
+    );
+    expect(outSchema.properties?.result?.required ?? []).not.toContain('distance_meters');
+  });
+
+  it('#165: lookup_objects advertises geometry_tolerance_meters input and geometry output', () => {
+    const inputSchema = advertisedInputSchema(openstreetmapLookupObjects.input);
+    const inputProps = inputSchema.properties as Record<
+      string,
+      { type?: string; minimum?: number; default?: unknown; description?: string }
+    >;
+    expect(inputProps.geometry_tolerance_meters).toMatchObject({ type: 'number', minimum: 0 });
+    expect(inputProps.geometry_tolerance_meters).not.toHaveProperty('default');
+    expect(inputSchema.required ?? []).not.toContain('geometry_tolerance_meters');
+
+    const outSchema = outputJsonSchema(openstreetmapLookupObjects);
+    expect(outSchema.properties?.results?.items?.properties?.geometry?.type).toBe('object');
+    expect(outSchema.properties?.results?.items?.required ?? []).not.toContain('geometry');
+  });
+
+  it('#159: query_nearby advertises required lat/lon pointing to openstreetmap_search_places', () => {
+    const inputSchema = advertisedInputSchema(openstreetmapQueryNearby.input);
+    expect(inputSchema.required).toEqual(['lat', 'lon']);
+    const inputProps = inputSchema.properties as Record<string, { description?: string }>;
+    expect(inputProps.lat?.description).toContain('openstreetmap_search_places');
+    expect(inputProps.lon?.description).toContain('openstreetmap_search_places');
+  });
+
+  it('#160/#166: convenience Overpass tools advertise include_edit_info, edit metadata, and extends_outside', () => {
+    for (const definition of [openstreetmapQueryNearby, openstreetmapQueryBbox]) {
+      const inputSchema = advertisedInputSchema(definition.input);
+      const inputProps = inputSchema.properties as Record<
+        string,
+        { type?: string; default?: unknown; description?: string }
+      >;
+      expect(inputProps.include_edit_info).toMatchObject({ type: 'boolean', default: false });
+      expect(inputSchema.required ?? []).not.toContain('include_edit_info');
+
+      const outSchema = outputJsonSchema(definition);
+      const itemProps = outSchema.properties?.elements?.items?.properties;
+      const itemRequired = outSchema.properties?.elements?.items?.required ?? [];
+      expect(itemProps?.last_edited?.type).toBe('string');
+      expect(itemProps?.version?.type).toBe('number');
+      expect(itemProps?.changeset?.type).toBe('number');
+      for (const field of ['last_edited', 'version', 'changeset']) {
+        expect(itemRequired).not.toContain(field);
+      }
+
+      if (definition === openstreetmapQueryBbox) {
+        expect(itemProps?.extends_outside?.type).toBe('boolean');
+        expect(itemRequired).not.toContain('extends_outside');
+      } else {
+        expect(itemProps).not.toHaveProperty('extends_outside');
+      }
     }
   });
 
@@ -1099,6 +1239,7 @@ describe('advertised facts held by prior decisions', () => {
         'endpoints_exhausted',
         'endpoints_unavailable',
         'endpoints_rejected',
+        'query_unsupported',
         'pacer_shed',
       ],
       openstreetmap_query_bbox: [
@@ -1114,6 +1255,7 @@ describe('advertised facts held by prior decisions', () => {
         'endpoints_exhausted',
         'endpoints_unavailable',
         'endpoints_rejected',
+        'query_unsupported',
         'pacer_shed',
       ],
       openstreetmap_query_raw: [
@@ -1183,6 +1325,7 @@ describe('advertised facts held by prior decisions', () => {
         endpoints_exhausted: 'error',
         endpoints_unavailable: 'error',
         endpoints_rejected: 'error',
+        query_unsupported: 'notice',
         pacer_shed: 'error',
       },
       openstreetmap_query_bbox: {
@@ -1198,6 +1341,7 @@ describe('advertised facts held by prior decisions', () => {
         endpoints_exhausted: 'error',
         endpoints_unavailable: 'error',
         endpoints_rejected: 'error',
+        query_unsupported: 'notice',
         pacer_shed: 'error',
       },
       openstreetmap_query_raw: {

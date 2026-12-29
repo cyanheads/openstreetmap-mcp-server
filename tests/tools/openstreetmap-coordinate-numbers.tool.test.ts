@@ -20,6 +20,7 @@ import { openstreetmapQueryNearby } from '@/mcp-server/tools/definitions/openstr
 import { openstreetmapReverseGeocode } from '@/mcp-server/tools/definitions/openstreetmap-reverse-geocode.tool.js';
 import { openstreetmapSearchPlaces } from '@/mcp-server/tools/definitions/openstreetmap-search-places.tool.js';
 import { initNominatimService } from '@/services/nominatim/nominatim-service.js';
+import { contentText as formatText } from '../helpers/content.js';
 import { type ContractError, captureThrown } from '../helpers/handler-error.js';
 import { markdownText } from '../helpers/markdown.js';
 
@@ -62,6 +63,15 @@ const PADDED_SEARCH_BODY = `[{"place_id":85003734,"licence":"Data © OpenStreetM
 /** `/reverse` over open ocean — HTTP 200 with an error body and no place fields. */
 const NO_COVERAGE_BODY = `{"error":"Unable to geocode"}`;
 
+/**
+ * Compact verbatim Nominatim jsonv2 payloads captured from live `/lookup?osm_ids=W50898115,R62422&format=jsonv2&addressdetails=1&extratags=1&namedetails=1` (#161).
+ */
+const SEATAC_NAMEDETAILS_WIRE = `{"place_id":307433771,"osm_type":"way","osm_id":50898115,"lat":"47.4480000","lon":"-122.3090000","category":"aeroway","type":"aerodrome","place_rank":30,"importance":0.65,"addresstype":"aeroway","name":"Seattle-Tacoma International Airport","display_name":"Seattle-Tacoma International Airport, SeaTac, King County, Washington, United States","extratags":{"ele":"129","wikidata":"Q14295","operator":"Port of Seattle"},"namedetails":{"faa":"SEA","ref":"SEA","iata":"SEA","icao":"KSEA","name":"Seattle-Tacoma International Airport","name:ja":"シアトル・タコマ国際空港","alt_name":"Sea-Tac Airport;SEA Airport"}}`;
+
+const BERLIN_NAMEDETAILS_WIRE = `{"place_id":298123456,"osm_type":"relation","osm_id":62422,"lat":"52.5170365","lon":"13.3888599","category":"boundary","type":"administrative","place_rank":8,"importance":0.79,"addresstype":"city","name":"Berlin","display_name":"Berlin, Deutschland","extratags":{"admin_level":"4","wikidata":"Q64"},"namedetails":{"ref":"BE","name":"Berlin","name:en":"Berlin","name:ja":"ベルリン州","alt_name":"Berlin","ISO3166-2":"DE-BE","official_name":"Berlin","_place_name:ja":"ベルリン","_place_name:vi":"Béc-lin"}}`;
+
+const EMPTY_MAPS_WIRE = `{"place_id":990011,"osm_type":"node","osm_id":123456,"lat":"47.6000000","lon":"-122.3000000","display_name":"Unnamed corner, Seattle, WA","extratags":{},"namedetails":null}`;
+
 function respondWith(body: string) {
   mockFetch.mockImplementation(async () => new Response(body, { status: 200 }));
 }
@@ -72,14 +82,6 @@ function respondWith(body: string) {
  */
 function tenant(): string {
   return `t-${Math.random().toString(36).slice(2)}`;
-}
-
-/** The rendered `content[]` text a content-only client reads. */
-function formatText(blocks: { type: string; text?: string }[]): string {
-  return blocks
-    .filter((block) => block.type === 'text')
-    .map((block) => block.text ?? '')
-    .join('\n');
 }
 
 async function runSearch(body = SEARCH_BODY) {
@@ -293,6 +295,290 @@ describe('Nominatim coordinates are numbers end to end (#77)', () => {
       expect(parsed.result.addresstype).toBe(addresstype);
       const text = formatText(openstreetmapReverseGeocode.format!(parsed));
       expect(markdownText(text)).toContain(`\nAddress type: ${addresstype}\n`);
+    });
+  });
+
+  /**
+   * #161 + empty extratags fold-in: real NominatimService + real handlers + output schemas +
+   * format() using live-captured W50898115 and R62422 wire payloads.
+   */
+  describe('namedetails and empty tag-map parity through the real service (#161)', () => {
+    it('forwards namedetails=1 on lookup, search, and reverse in 1 upstream request each and renders both surfaces', async () => {
+      respondWith(`[${SEATAC_NAMEDETAILS_WIRE},${BERLIN_NAMEDETAILS_WIRE}]`);
+      const lookupCtx = createMockContext({
+        tenantId: tenant(),
+        errors: openstreetmapLookupObjects.errors,
+      });
+      const lookupResult = openstreetmapLookupObjects.output.parse(
+        await openstreetmapLookupObjects.handler(
+          openstreetmapLookupObjects.input.parse({
+            osm_ids: ['W50898115', 'R62422'],
+            extratags: true,
+            namedetails: true,
+          }),
+          lookupCtx,
+        ),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('namedetails')).toBe(
+        '1',
+      );
+      expect(lookupResult.results[0]!.namedetails).toMatchObject({
+        iata: 'SEA',
+        icao: 'KSEA',
+        faa: 'SEA',
+        alt_name: 'Sea-Tac Airport;SEA Airport',
+      });
+      expect(lookupResult.results[1]!.namedetails).toMatchObject({
+        'ISO3166-2': 'DE-BE',
+        '_place_name:ja': 'ベルリン',
+      });
+      const lookupText = formatText(openstreetmapLookupObjects.format!(lookupResult));
+      expect(lookupText).toContain('**Name details:**');
+      expect(lookupText).toContain('iata: SEA');
+      expect(lookupText).toContain('\\_place_name:ja: ベルリン');
+      expect(markdownText(lookupText)).toContain('_place_name:ja: ベルリン');
+
+      // Repeated identical lookup uses cache (0 new upstream requests).
+      await openstreetmapLookupObjects.handler(
+        openstreetmapLookupObjects.input.parse({
+          osm_ids: ['W50898115', 'R62422'],
+          extratags: true,
+          namedetails: true,
+        }),
+        lookupCtx,
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Search with namedetails=true (fresh service so no pacer delay).
+      initNominatimService({} as unknown as AppConfig, {} as unknown as StorageService);
+      mockFetch.mockClear();
+      respondWith(`[${SEATAC_NAMEDETAILS_WIRE}]`);
+      const searchResult = openstreetmapSearchPlaces.output.parse(
+        await openstreetmapSearchPlaces.handler(
+          openstreetmapSearchPlaces.input.parse({ query: 'Sea-Tac', limit: 1, namedetails: true }),
+          createMockContext({ tenantId: tenant(), errors: openstreetmapSearchPlaces.errors }),
+        ),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('namedetails')).toBe(
+        '1',
+      );
+      expect(searchResult.results[0]!.namedetails?.iata).toBe('SEA');
+      expect(formatText(openstreetmapSearchPlaces.format!(searchResult))).toContain(
+        '**Name details:**',
+      );
+
+      // Reverse with namedetails=true.
+      initNominatimService({} as unknown as AppConfig, {} as unknown as StorageService);
+      mockFetch.mockClear();
+      respondWith(SEATAC_NAMEDETAILS_WIRE);
+      const reverseResult = openstreetmapReverseGeocode.output.parse(
+        await openstreetmapReverseGeocode.handler(
+          openstreetmapReverseGeocode.input.parse({
+            lat: 47.448,
+            lon: -122.309,
+            namedetails: true,
+          }),
+          createMockContext({ tenantId: tenant(), errors: openstreetmapReverseGeocode.errors }),
+        ),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('namedetails')).toBe(
+        '1',
+      );
+      expect(reverseResult.result.namedetails?.icao).toBe('KSEA');
+      expect(formatText(openstreetmapReverseGeocode.format!(reverseResult))).toContain(
+        '**Name details:**',
+      );
+    });
+
+    it('omits empty extratags: {} and null/empty namedetails on structuredContent and content[] alike', async () => {
+      respondWith(`[${EMPTY_MAPS_WIRE}]`);
+      const searchResult = openstreetmapSearchPlaces.output.parse(
+        await openstreetmapSearchPlaces.handler(
+          openstreetmapSearchPlaces.input.parse({
+            query: 'Unnamed corner',
+            limit: 1,
+            extratags: true,
+            namedetails: true,
+          }),
+          createMockContext({ tenantId: tenant(), errors: openstreetmapSearchPlaces.errors }),
+        ),
+      );
+      const searchPlace = searchResult.results[0]!;
+      expect(Object.hasOwn(searchPlace, 'extratags')).toBe(false);
+      expect(Object.hasOwn(searchPlace, 'namedetails')).toBe(false);
+      const searchText = formatText(openstreetmapSearchPlaces.format!(searchResult));
+      expect(searchText).not.toContain('**Extra tags:**');
+      expect(searchText).not.toContain('**Name details:**');
+
+      initNominatimService({} as unknown as AppConfig, {} as unknown as StorageService);
+      respondWith(EMPTY_MAPS_WIRE);
+      const reverseResult = openstreetmapReverseGeocode.output.parse(
+        await openstreetmapReverseGeocode.handler(
+          openstreetmapReverseGeocode.input.parse({
+            lat: 47.6,
+            lon: -122.3,
+            extratags: true,
+            namedetails: true,
+          }),
+          createMockContext({ tenantId: tenant(), errors: openstreetmapReverseGeocode.errors }),
+        ),
+      );
+      expect(Object.hasOwn(reverseResult.result, 'extratags')).toBe(false);
+      expect(Object.hasOwn(reverseResult.result, 'namedetails')).toBe(false);
+      const reverseText = formatText(openstreetmapReverseGeocode.format!(reverseResult));
+      expect(reverseText).not.toContain('**Extra tags:**');
+      expect(reverseText).not.toContain('**Name details:**');
+
+      initNominatimService({} as unknown as AppConfig, {} as unknown as StorageService);
+      respondWith(`[${EMPTY_MAPS_WIRE.replace('"namedetails":null', '"namedetails":{}')}]`);
+      const lookupResult = openstreetmapLookupObjects.output.parse(
+        await openstreetmapLookupObjects.handler(
+          openstreetmapLookupObjects.input.parse({
+            osm_ids: ['N123456'],
+            extratags: true,
+            namedetails: true,
+          }),
+          createMockContext({ tenantId: tenant(), errors: openstreetmapLookupObjects.errors }),
+        ),
+      );
+      const lookupPlace = lookupResult.results[0]!;
+      expect(Object.hasOwn(lookupPlace, 'extratags')).toBe(false);
+      expect(Object.hasOwn(lookupPlace, 'namedetails')).toBe(false);
+      const lookupText = formatText(openstreetmapLookupObjects.format!(lookupResult));
+      expect(lookupText).not.toContain('**Extra tags:**');
+      expect(lookupText).not.toContain('**Name details:**');
+    });
+  });
+
+  /**
+   * #164 and #165 end-to-end through the real NominatimService, tool handlers,
+   * output schemas, and format() — asserting 1 upstream request per uncached call
+   * and 0 on cache hits.
+   */
+  describe('reverse distance_meters and lookup geometry end to end (#164, #165)', () => {
+    const REVERSE_POLYGON_WIRE = `{"place_id":307433771,"osm_type":"relation","osm_id":237385,"lat":"47.6038321","lon":"-122.3300624","category":"boundary","type":"administrative","addresstype":"city","name":"Seattle","display_name":"Seattle, King County, Washington, United States","geojson":{"type":"Polygon","coordinates":[[[-122.4359,47.4955],[-122.2361,47.4955],[-122.2361,47.7341],[-122.4359,47.7341],[-122.4359,47.4955]]]}}`;
+
+    const LOOKUP_MULTI_GEOM_WIRE = `[${JSON.stringify({
+      place_id: 298123456,
+      osm_type: 'node',
+      osm_id: 240109189,
+      lat: '52.5170365',
+      lon: '13.3888599',
+      display_name: 'Berlin, Deutschland',
+      name: 'Berlin',
+      geojson: { type: 'Point', coordinates: [13.3888599, 52.5170365] },
+    })},${JSON.stringify({
+      place_id: 324761213,
+      osm_type: 'way',
+      osm_id: 12903132,
+      lat: '47.6205131',
+      lon: '-122.3493036',
+      display_name: 'Space Needle, 400, Broad Street, Seattle, Washington, 98109, United States',
+      name: 'Space Needle',
+      geojson: {
+        type: 'Polygon',
+        coordinates: [
+          [
+            [-122.3495, 47.6204],
+            [-122.3491, 47.6204],
+            [-122.3491, 47.6206],
+            [-122.3495, 47.6206],
+            [-122.3495, 47.6204],
+          ],
+        ],
+      },
+    })},${JSON.stringify({
+      place_id: 308519901,
+      osm_type: 'relation',
+      osm_id: 9533,
+      lat: '48.8594154',
+      lon: '2.3787410',
+      display_name: 'Paris 11e Arrondissement, Paris, Île-de-France, France',
+      name: 'Paris 11e Arrondissement',
+      geojson: {
+        type: 'Polygon',
+        coordinates: [
+          [
+            [2.363, 48.849],
+            [2.399, 48.849],
+            [2.399, 48.872],
+            [2.363, 48.872],
+            [2.363, 48.849],
+          ],
+        ],
+      },
+    })}]`;
+
+    it('computes distance_meters on reverse_geocode in 1 upstream request, strips geojson, and serves cache hits in 0 requests', async () => {
+      respondWith(REVERSE_POLYGON_WIRE);
+      const ctx = createMockContext({
+        tenantId: tenant(),
+        errors: openstreetmapReverseGeocode.errors,
+      });
+      const first = openstreetmapReverseGeocode.output.parse(
+        await openstreetmapReverseGeocode.handler(
+          openstreetmapReverseGeocode.input.parse({ lat: 47.6205, lon: -122.3493, zoom: 10 }),
+          ctx,
+        ),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const url = new URL(mockFetch.mock.calls[0]![0] as string);
+      expect(url.searchParams.get('polygon_geojson')).toBe('1');
+      expect(url.searchParams.get('polygon_threshold')).toBe('0.0001');
+      expect(first.result.distance_meters).toBe(0);
+      expect(Object.hasOwn(first.result, 'geojson')).toBe(false);
+      expect(formatText(openstreetmapReverseGeocode.format!(first))).toContain(
+        '**Coordinates:** 47.6038321, -122.3300624\n**Distance:** 0 m\n',
+      );
+
+      // Repeat uses cache (0 extra upstream requests).
+      const second = openstreetmapReverseGeocode.output.parse(
+        await openstreetmapReverseGeocode.handler(
+          openstreetmapReverseGeocode.input.parse({ lat: 47.6205, lon: -122.3493, zoom: 10 }),
+          ctx,
+        ),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(second.result.distance_meters).toBe(0);
+    });
+
+    it('omits distance_meters on both surfaces when reverse_geocode receives no geojson', async () => {
+      const parsed = await runReverse(REVERSE_BODY);
+      expect(Object.hasOwn(parsed.result, 'distance_meters')).toBe(false);
+      expect(formatText(openstreetmapReverseGeocode.format!(parsed))).not.toContain(
+        '**Distance:**',
+      );
+    });
+
+    it('returns Point and Polygon geometries on lookup_objects in 1 upstream request and hits cache on repeat', async () => {
+      respondWith(LOOKUP_MULTI_GEOM_WIRE);
+      const ctx = createMockContext({
+        tenantId: tenant(),
+        errors: openstreetmapLookupObjects.errors,
+      });
+      const args = {
+        osm_ids: ['N240109189', 'W12903132', 'R9533'],
+        geometry_tolerance_meters: 10,
+      };
+      const first = openstreetmapLookupObjects.output.parse(
+        await openstreetmapLookupObjects.handler(openstreetmapLookupObjects.input.parse(args), ctx),
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const url = new URL(mockFetch.mock.calls[0]![0] as string);
+      expect(url.searchParams.get('polygon_geojson')).toBe('1');
+      expect(url.searchParams.get('polygon_threshold')).toBe(String(10 / 111_320));
+      expect(first.results.map((r) => r.geometry?.type)).toEqual(['Point', 'Polygon', 'Polygon']);
+      const text = formatText(openstreetmapLookupObjects.format!(first));
+      expect(text).toContain(
+        '**Geometry:** `{"type":"Point","coordinates":[13.3888599,52.5170365]}`',
+      );
+
+      // Repeat uses cache (0 extra upstream requests).
+      await openstreetmapLookupObjects.handler(openstreetmapLookupObjects.input.parse(args), ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
     });
   });
 
