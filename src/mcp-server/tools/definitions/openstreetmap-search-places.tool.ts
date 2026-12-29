@@ -9,7 +9,7 @@ import { escapeMarkdownInline as escapeMarkdownText } from '@cyanheads/mcp-ts-co
 import { failNominatimRequest, nominatimErrors } from '@/services/nominatim/nominatim-error.js';
 import { getNominatimService } from '@/services/nominatim/nominatim-service.js';
 import type { NominatimSearchParams } from '@/services/nominatim/types.js';
-import { appendPlaceLines } from './openstreetmap-format.js';
+import { appendPlaceLines, nonEmptyStringMap } from './openstreetmap-format.js';
 import { clampLimit, limitNoticeField } from './openstreetmap-limit.js';
 import { renderNoticeMarkdown } from './openstreetmap-markdown-escape.js';
 import {
@@ -25,6 +25,7 @@ import {
   nominatimAddressTypeOutput,
   nominatimLanguageInput,
 } from './openstreetmap-nominatim-input.js';
+import { OSM_REF_PATTERN, parseOsmRef } from './openstreetmap-osm-ids.js';
 import {
   TAG_SELECTION_CAVEAT,
   tagSelectionCaveatOnEveryResponse,
@@ -83,7 +84,7 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
         .string()
         .optional()
         .describe(
-          'Free-form search string, e.g. "Space Needle Seattle" or "1600 Pennsylvania Ave NW, Washington DC". Not combinable with the structured address fields. Nominatim reads commas as an address hierarchy, so give the name plus its city or region and nothing in between: "Beinecke Library, New Haven" matches where "Beinecke Library, Yale University, New Haven" returns nothing.',
+          'Free-form search string, e.g. "Space Needle Seattle" or "1600 Pennsylvania Ave NW, Washington DC". Not combinable with the structured address fields. Nominatim reads commas as an address hierarchy, so give the name plus its city or region and nothing in between: "Beinecke Library, New Haven" matches where "Beinecke Library, Yale University, New Haven" returns nothing. For a category search use "in" phrasing ("pharmacy in Seattle") — returns only best-ranked matches; enumerate every match in an area with openstreetmap_query_bbox and within.',
         ),
       street: z
         .string()
@@ -181,7 +182,13 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
         .boolean()
         .default(false)
         .describe(
-          "Include the matched object's extra OSM tags — contact and metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). An absent tag describes that object, not OpenStreetMap. Increases response size.",
+          'Include extra OSM tags — contact/metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Omits alternate names/codes (use namedetails), address/primary tags (returned in their own fields), and keys Nominatim drops at import; use openstreetmap_query_raw for the full OSM tag set. Increases response size.',
+        ),
+      namedetails: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Include alternate names, translations, and reference codes (alt_name, official_name, name:*, ref, iata, icao, ISO3166-2) that Nominatim separates from extratags. Can be large for major places (hundreds of translations).',
         ),
       language: nominatimLanguageInput,
       exclude_place_ids: z
@@ -252,7 +259,13 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
               .record(z.string(), z.string())
               .optional()
               .describe(
-                'Extra OSM tags this object carries — contact and metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Present only when extratags was requested; an absent tag describes this object, not OpenStreetMap.',
+                'Extra OSM tags Nominatim imported — contact/metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Present only when requested and non-empty; omits alternate names/codes (namedetails), address/primary tags (in their own fields), and unimported keys — use openstreetmap_query_raw for the full OSM tag set.',
+              ),
+            namedetails: z
+              .record(z.string(), z.string())
+              .optional()
+              .describe(
+                'Alternate names, translations, and reference codes (alt_name, official_name, name:*, ref, iata, icao, ISO3166-2). Present only when namedetails was requested and non-empty; omits address/primary tags, extratags, and unimported keys — use openstreetmap_query_raw for the full OSM tag set.',
               ),
           })
           .describe('A single geocoding result.'),
@@ -344,7 +357,7 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
       severity: 'notice',
       when: 'No places matched, and no exclude_place_ids were supplied — an exhausted paging walk returns success with zero results instead.',
       recovery:
-        'Drop any intermediate qualifier token (a parent institution or campus between the POI and the city) and retry as "name, city", check spelling, or switch to the structured address fields.',
+        'Drop any intermediate qualifier token (a parent institution or campus between the POI and the city) and retry as "name, city", check spelling, or switch to the structured address fields. For category searches use "in" phrasing ("pharmacy in Seattle"), or enumerate by tag with openstreetmap_query_bbox and within.',
     },
     {
       reason: 'conflicting_query_mode',
@@ -478,6 +491,7 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
       ...(input.layer?.trim() ? { layer: input.layer } : {}),
       ...(input.featureType ? { featureType: input.featureType } : {}),
       extratags: input.extratags,
+      namedetails: input.namedetails,
       ...(input.language?.trim() ? { language: input.language } : {}),
       ...(excludePlaceIds.length ? { excludePlaceIds } : {}),
       // Nominatim takes any two opposite corners of the box, each as longitude then
@@ -556,7 +570,19 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
         );
       }
       const message = `No places found for "${effectiveQuery}"`;
-      if (hasQuery) throw ctx.fail('no_results', message);
+      if (searchParams.q) {
+        // #163: an unfiltered free-form miss whose whole query is a valid OSM ref or
+        // openstreetmap.org/osm.org URL belongs on openstreetmap_lookup_objects, not a rewrite.
+        const parsed = parseOsmRef(searchParams.q, OSM_REF_PATTERN);
+        if (parsed.kind === 'ref') {
+          throw ctx.fail('no_results', message, {
+            recovery: {
+              hint: `This looks like an OpenStreetMap object reference, not a place name. Look it up directly with openstreetmap_lookup_objects using osm_ids: ["${parsed.ref}"].`,
+            },
+          });
+        }
+        throw ctx.fail('no_results', message);
+      }
       /**
        * The declared hint is written for free-form text (#18): a structured call cannot retry
        * as "name, city" or switch to the mode it already used. Fields are read off the request,
@@ -633,22 +659,27 @@ export const openstreetmapSearchPlaces = tool('openstreetmap_search_places', {
     ctx.enrich({ tagSelectionCaveat: TAG_SELECTION_CAVEAT });
 
     return {
-      results: results.map((r) => ({
-        place_id: r.place_id,
-        ...(r.osm_type ? { osm_type: r.osm_type } : {}),
-        ...(r.osm_id !== undefined ? { osm_id: r.osm_id } : {}),
-        lat: r.lat,
-        lon: r.lon,
-        display_name: r.display_name,
-        ...(r.name ? { name: r.name } : {}),
-        ...(r.category ? { category: r.category } : {}),
-        ...(r.type ? { type: r.type } : {}),
-        ...nominatimAddressTypeEntry(r.addresstype),
-        ...(r.importance !== undefined ? { importance: r.importance } : {}),
-        ...(r.address ? { address: r.address } : {}),
-        ...(r.boundingbox ? { boundingbox: r.boundingbox } : {}),
-        ...(r.extratags ? { extratags: r.extratags } : {}),
-      })),
+      results: results.map((r) => {
+        const extratags = nonEmptyStringMap(r.extratags);
+        const namedetails = input.namedetails ? nonEmptyStringMap(r.namedetails) : undefined;
+        return {
+          place_id: r.place_id,
+          ...(r.osm_type ? { osm_type: r.osm_type } : {}),
+          ...(r.osm_id !== undefined ? { osm_id: r.osm_id } : {}),
+          lat: r.lat,
+          lon: r.lon,
+          display_name: r.display_name,
+          ...(r.name ? { name: r.name } : {}),
+          ...(r.category ? { category: r.category } : {}),
+          ...(r.type ? { type: r.type } : {}),
+          ...nominatimAddressTypeEntry(r.addresstype),
+          ...(r.importance !== undefined ? { importance: r.importance } : {}),
+          ...(r.address ? { address: r.address } : {}),
+          ...(r.boundingbox ? { boundingbox: r.boundingbox } : {}),
+          ...(extratags ? { extratags } : {}),
+          ...(namedetails ? { namedetails } : {}),
+        };
+      }),
       total: results.length,
       attribution: ATTRIBUTION,
     };

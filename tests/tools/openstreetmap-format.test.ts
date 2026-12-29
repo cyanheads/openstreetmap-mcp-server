@@ -31,7 +31,7 @@ describe('raw Overpass value rendering', () => {
   ])('preserves visible text for %j without active markup', (value) => {
     const expected = typeof value === 'object' ? JSON.stringify(value) : String(value);
     const rendered = escapeMarkdownValue(value);
-    expect(markdownText(rendered)).toBe(expected.replace(/\r\n?/g, '\n'));
+    expect(markdownText(rendered)).toBe(expected);
     const tokens = commonmark.parse(rendered, {});
     expect(
       tokens.every((token) => ['paragraph_open', 'inline', 'paragraph_close'].includes(token.type)),
@@ -329,6 +329,66 @@ describe('appendPlaceLines', () => {
       const lines: string[] = [];
       appendPlaceLines(lines, { extratags: {} });
       expect(lines.some((l) => l.includes('**Extra tags:**'))).toBe(false);
+    });
+  });
+
+  describe('namedetails line (#161)', () => {
+    it('appends namedetails after extratags when present and non-empty', () => {
+      const lines: string[] = [];
+      appendPlaceLines(lines, {
+        extratags: { wikidata: 'Q14295', ele: '129' },
+        namedetails: {
+          iata: 'SEA',
+          icao: 'KSEA',
+          faa: 'SEA',
+          ref: 'SEA',
+          alt_name: 'Sea-Tac Airport;SEA Airport',
+        },
+      });
+      expect(lines).toEqual([
+        '**Extra tags:** wikidata: Q14295, ele: 129',
+        '**Name details:** iata: SEA, icao: KSEA, faa: SEA, ref: SEA, alt_name: Sea-Tac Airport;SEA Airport',
+      ]);
+    });
+
+    it('escapes leading-underscore keys and hostile keys/values without active Markdown', () => {
+      const lines: string[] = [];
+      appendPlaceLines(lines, {
+        namedetails: {
+          '_place_name:ja': 'ベルリン',
+          '_place_name:vi': 'Béc-lin',
+          'ISO3166-2': 'DE-BE',
+          '# *hostile*': '[link](https://evil.example) <script>a\nb</script>',
+        },
+      });
+      expect(lines).toHaveLength(1);
+      const line = lines[0]!;
+      expect(line).toContain('\\_place_name:ja: ベルリン');
+      expect(line).toContain('\\_place_name:vi: Béc-lin');
+      expect(line).toContain('ISO3166-2: DE-BE');
+      expect(markdownText(line)).toBe(
+        'Name details: _place_name:ja: ベルリン, _place_name:vi: Béc-lin, ISO3166-2: DE-BE, # *hostile*: [link](https://evil.example) <script>a\nb</script>',
+      );
+      expect(commonmark.render(line)).not.toContain('<script>');
+      expect(commonmark.render(line)).not.toContain('<a ');
+      const inlineTokens = commonmark
+        .parse(line, {})
+        .flatMap((token) => token.children ?? [])
+        .map((token) => token.type);
+      expect(inlineTokens).not.toContain('em_open');
+      expect(inlineTokens).not.toContain('link_open');
+    });
+
+    it.each([
+      ['absent', {}],
+      ['undefined', { namedetails: undefined }],
+      ['empty object', { namedetails: {} }],
+      ['null', { namedetails: null as unknown as Record<string, string> }],
+      ['array', { namedetails: [] as unknown as Record<string, string> }],
+    ])('omits namedetails line when %s', (_label, input) => {
+      const lines: string[] = [];
+      appendPlaceLines(lines, input);
+      expect(lines.some((l) => l.includes('**Name details:**'))).toBe(false);
     });
   });
 

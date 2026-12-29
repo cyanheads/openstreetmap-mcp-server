@@ -15,6 +15,7 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { geoJsonDistanceMeters } from '../geo-distance.js';
 import type {
   NominatimErrorBody,
   NominatimLookupParams,
@@ -61,6 +62,16 @@ const MARKUP_DOCUMENT_PATTERN = /^\s*<[?!a-z]/i;
 
 /** Characters of an unrecognized non-JSON body quoted into the error message. */
 const NOMINATIM_BODY_EXCERPT_LIMIT = 200;
+
+/**
+ * Simplification tolerance in degrees for `/reverse` geometry requests (#164): 0.0001° is
+ * ~11 m at the equator, keeping wire sizes small while measuring nearest-point distance to
+ * within ~11 m. The geometry itself is stripped before caching and never returned to callers.
+ */
+const REVERSE_POLYGON_THRESHOLD = '0.0001';
+
+/** Meters per degree at the equator (WGS84), for converting meter tolerances to Nominatim degrees (#165). */
+const METERS_PER_DEGREE = 111_320;
 
 /**
  * Returns false for failures that cannot clear inside the retry window, so
@@ -285,11 +296,41 @@ function parseCoordinate(value: unknown, field: string, place: RawNominatimPlace
 }
 
 /**
- * Converts a wire record to the domain shape. The bounding box keeps Nominatim's own
- * [south, north, west, east] order — only the element type changes.
+ * Extracts a non-empty string-to-string record from an optional Nominatim map field
+ * (`extratags`, `namedetails`). Nominatim returns `{}` or `null` when a requested map has
+ * no entries, and untrusted endpoints may return non-objects or non-string values; omitting
+ * empty or malformed maps here keeps `NominatimPlace` faithful to its type and keeps
+ * `structuredContent` and `content[]` in parity.
  */
-function parsePlace(raw: RawNominatimPlace): NominatimPlace {
-  const { lat, lon, boundingbox, ...rest } = raw;
+function parseStringMap(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value as Record<string, unknown>).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string',
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Returns `value` when it is a non-null plain GeoJSON object, or `undefined` otherwise. */
+function parseGeoJson(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * Converts a wire record to the domain shape. The bounding box keeps Nominatim's own
+ * [south, north, west, east] order — only the element type changes. `geojson` is always
+ * stripped unless `includeGeoJson` is set, so reverse-geocode geometries never enter the
+ * cache or reach callers.
+ */
+function parsePlace(
+  raw: RawNominatimPlace,
+  options?: { includeGeoJson?: boolean },
+): NominatimPlace {
+  const { lat, lon, boundingbox, extratags, namedetails, geojson, ...rest } = raw;
+  const parsedExtratags = parseStringMap(extratags);
+  const parsedNamedetails = parseStringMap(namedetails);
+  const parsedGeoJson = options?.includeGeoJson ? parseGeoJson(geojson) : undefined;
   return {
     ...rest,
     lat: parseCoordinate(lat, 'lat', raw),
@@ -301,6 +342,9 @@ function parsePlace(raw: RawNominatimPlace): NominatimPlace {
           ) as [number, number, number, number],
         }
       : {}),
+    ...(parsedExtratags ? { extratags: parsedExtratags } : {}),
+    ...(parsedNamedetails ? { namedetails: parsedNamedetails } : {}),
+    ...(parsedGeoJson ? { geojson: parsedGeoJson } : {}),
   };
 }
 
@@ -480,6 +524,7 @@ export class NominatimService {
     // all-lowercase form silently disables the filter.
     setIfTruthy('featureType', params.featureType);
     if (params.extratags) queryParams.extratags = '1';
+    if (params.namedetails) queryParams.namedetails = '1';
     setIfTruthy('accept-language', params.language);
     // A viewbox alone biases ranking; bounded=1 turns it into a hard filter. Sent as
     // a bare flag rather than bounded=0, which Nominatim would read as unset anyway.
@@ -494,7 +539,7 @@ export class NominatimService {
     ctx.log.info('Nominatim search', { params });
 
     return this.request('search', queryParams, ctx, (places: RawNominatimPlace[]) =>
-      places.map(parsePlace),
+      places.map((place) => parsePlace(place)),
     );
   }
 
@@ -505,10 +550,13 @@ export class NominatimService {
     const queryParams: Record<string, string> = {
       lat: String(params.lat),
       lon: String(params.lon),
+      polygon_geojson: '1',
+      polygon_threshold: REVERSE_POLYGON_THRESHOLD,
     };
     if (params.zoom !== undefined) queryParams.zoom = String(params.zoom);
     if (params.layer) queryParams.layer = params.layer;
     if (params.extratags) queryParams.extratags = '1';
+    if (params.namedetails) queryParams.namedetails = '1';
     if (params.language) queryParams['accept-language'] = params.language;
 
     ctx.log.info('Nominatim reverse', { lat: params.lat, lon: params.lon });
@@ -517,21 +565,36 @@ export class NominatimService {
       'reverse',
       queryParams,
       ctx,
-      (body: RawNominatimPlace | NominatimErrorBody) => ('error' in body ? body : parsePlace(body)),
+      (body: RawNominatimPlace | NominatimErrorBody) => {
+        if ('error' in body) return body;
+        const place = parsePlace(body);
+        const distanceMeters = geoJsonDistanceMeters(body.geojson, {
+          lat: params.lat,
+          lon: params.lon,
+        });
+        return distanceMeters !== undefined ? { ...place, distanceMeters } : place;
+      },
     );
   }
 
   lookup(params: NominatimLookupParams, ctx: Context): Promise<NominatimPlace[]> {
+    const toleranceMeters = params.geometryToleranceMeters;
+    const includeGeoJson = toleranceMeters !== undefined;
     const queryParams: Record<string, string> = {
       osm_ids: params.osm_ids.join(','),
     };
     if (params.extratags) queryParams.extratags = '1';
+    if (params.namedetails) queryParams.namedetails = '1';
     if (params.language) queryParams['accept-language'] = params.language;
+    if (toleranceMeters !== undefined) {
+      queryParams.polygon_geojson = '1';
+      queryParams.polygon_threshold = String(toleranceMeters / METERS_PER_DEGREE);
+    }
 
     ctx.log.info('Nominatim lookup', { osm_ids: params.osm_ids });
 
     return this.request('lookup', queryParams, ctx, (places: RawNominatimPlace[]) =>
-      places.map(parsePlace),
+      places.map((place) => parsePlace(place, { includeGeoJson })),
     );
   }
 }

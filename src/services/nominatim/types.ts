@@ -24,7 +24,9 @@ export type RawNominatimPlace = {
   addresstype?: string;
   address?: Record<string, string>;
   boundingbox?: [string, string, string, string];
-  extratags?: Record<string, string>;
+  extratags?: Record<string, string> | null;
+  namedetails?: Record<string, string> | null;
+  geojson?: Record<string, unknown> | null;
 };
 
 /**
@@ -33,10 +35,17 @@ export type RawNominatimPlace = {
  * result satisfies the numeric inputs of openstreetmap_query_nearby,
  * openstreetmap_query_bbox and openstreetmap_reverse_geocode without a conversion step.
  */
-export type NominatimPlace = Omit<RawNominatimPlace, 'lat' | 'lon' | 'boundingbox'> & {
+export type NominatimPlace = Omit<
+  RawNominatimPlace,
+  'lat' | 'lon' | 'boundingbox' | 'extratags' | 'namedetails' | 'geojson'
+> & {
   lat: number;
   lon: number;
   boundingbox?: [number, number, number, number];
+  extratags?: Record<string, string>;
+  namedetails?: Record<string, string>;
+  distanceMeters?: number;
+  geojson?: Record<string, unknown>;
 };
 
 /**
@@ -60,6 +69,7 @@ export type NominatimSearchParams = {
   layer?: string;
   featureType?: string;
   extratags?: boolean;
+  namedetails?: boolean;
   language?: string;
   /** place_ids (or `<osm_type><osm_id>` refs) to drop from results — forwarded as `exclude_place_ids`. */
   excludePlaceIds?: string[];
@@ -80,6 +90,7 @@ export type NominatimReverseParams = {
   zoom?: number;
   layer?: string;
   extratags?: boolean;
+  namedetails?: boolean;
   language?: string;
 };
 
@@ -87,5 +98,7 @@ export type NominatimReverseParams = {
 export type NominatimLookupParams = {
   osm_ids: string[];
   extratags?: boolean;
+  namedetails?: boolean;
   language?: string;
+  geometryToleranceMeters?: number;
 };

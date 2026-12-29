@@ -16,6 +16,7 @@ import type {
   NominatimPlace,
   NominatimReverseParams,
 } from '@/services/nominatim/types.js';
+import { contentText } from '../helpers/content.js';
 import { type ContractError, captureThrown, wireError } from '../helpers/handler-error.js';
 import { markdownText } from '../helpers/markdown.js';
 
@@ -102,7 +103,7 @@ describe('openstreetmapReverseGeocode', () => {
       } as never);
       expect(result.isError).not.toBe(true);
       expect(mockReverse).toHaveBeenCalledWith(
-        { lat: 47.6205, lon: -122.3493, zoom: 18, extratags: false },
+        { lat: 47.6205, lon: -122.3493, zoom: 18, extratags: false, namedetails: false },
         expect.anything(),
       );
       expect(result.structuredContent).toMatchObject({ result: { place_id: 5678 } });
@@ -239,9 +240,9 @@ describe('openstreetmapReverseGeocode', () => {
   });
 
   /**
-   * Regression for #52: the tool matched on proximity and never disclosed that
-   * extratags decorates whatever object it matched rather than selecting one, so an
-   * absent tag read as an absent tag in OpenStreetMap.
+   * Regression for #52 / #161: the tool matched on proximity and never disclosed that
+   * extratags/namedetails decorate whatever object it matched rather than selecting one,
+   * and omit other OSM tags (use openstreetmap_query_raw for the full OSM tag set).
    */
   describe('tag-selection caveat (#52)', () => {
     it('reaches structuredContent and content[] when extratags was requested', async () => {
@@ -281,8 +282,8 @@ describe('openstreetmapReverseGeocode', () => {
     });
 
     // Coordinates pick the object here, so no tag-selection mistake is available. The
-    // one live hazard needs the tag map, which a default call does not carry.
-    it('stays off when extratags was not requested', async () => {
+    // live hazard needs extratags or namedetails, neither of which a default call carries.
+    it('stays off when neither extratags nor namedetails was requested', async () => {
       mockReverse.mockResolvedValue(validPlace);
       const result = await runToolContract(openstreetmapReverseGeocode, {
         lat: 47.6205,
@@ -296,6 +297,122 @@ describe('openstreetmapReverseGeocode', () => {
           .map((block) => block.text ?? '')
           .join('\n'),
       ).not.toContain('Overpass-only');
+    });
+
+    it('reaches structuredContent and content[] when namedetails alone or with extratags was requested (#161)', async () => {
+      mockReverse.mockResolvedValue(sparsePlace);
+      for (const flags of [
+        { extratags: false, namedetails: true },
+        { extratags: true, namedetails: true },
+      ]) {
+        const result = await runToolContract(openstreetmapReverseGeocode, {
+          lat: 47.6205,
+          lon: -122.3493,
+          ...flags,
+        });
+        const structured = result.structuredContent as { tagSelectionCaveat?: string };
+        expect(structured.tagSelectionCaveat).toContain('Overpass-only');
+        expect(structured.tagSelectionCaveat).toContain('namedetails');
+        expect(structured.tagSelectionCaveat).toContain('openstreetmap_query_raw');
+        expect(structured.tagSelectionCaveat).not.toMatch(/an absent (attribute )?tag describes/i);
+        expect(contentText(result.content)).toContain(structured.tagSelectionCaveat!);
+      }
+    });
+  });
+
+  describe('namedetails and empty tag-map parity (#161)', () => {
+    const placeWithNames: NominatimPlace = {
+      ...validPlace,
+      extratags: { wikidata: 'Q14295' },
+      namedetails: {
+        iata: 'SEA',
+        icao: 'KSEA',
+        alt_name: 'Sea-Tac Airport;SEA Airport',
+        '_place_name:ja': 'シアトル',
+      },
+    };
+
+    it('forwards namedetails: true (alone or with extratags/language) and renders both surfaces', async () => {
+      mockReverse.mockResolvedValue(placeWithNames);
+      const result = await runToolContract(openstreetmapReverseGeocode, {
+        lat: 47.448,
+        lon: -122.309,
+        namedetails: true,
+        language: 'en',
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockReverse).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lat: 47.448,
+          lon: -122.309,
+          extratags: false,
+          namedetails: true,
+          language: 'en',
+        }),
+        expect.anything(),
+      );
+      const structured = result.structuredContent as {
+        result: { namedetails?: Record<string, string> };
+      };
+      expect(structured.result.namedetails).toEqual(placeWithNames.namedetails);
+      const text = contentText(result.content);
+      expect(text).toContain('**Name details:**');
+      expect(text).toContain('iata: SEA');
+      expect(text).toContain('\\_place_name:ja: シアトル');
+    });
+
+    it('omits namedetails when namedetails is false even if upstream returned one', async () => {
+      mockReverse.mockResolvedValue(placeWithNames);
+      const result = await runToolContract(openstreetmapReverseGeocode, {
+        lat: 47.448,
+        lon: -122.309,
+      });
+      const place = (result.structuredContent as { result: Record<string, unknown> }).result;
+      expect(Object.hasOwn(place, 'namedetails')).toBe(false);
+      expect(contentText(result.content)).not.toContain('**Name details:**');
+    });
+
+    it.each([
+      ['empty object {}', {}],
+      ['null', null],
+      ['array []', []],
+      ['number', 5],
+      ['string', 'bad'],
+      ['boolean', true],
+    ])(
+      'omits extratags and namedetails on both surfaces when upstream sends %s',
+      async (_label, badValue) => {
+        mockReverse.mockResolvedValue({
+          ...sparsePlace,
+          extratags: badValue as unknown as Record<string, string>,
+          namedetails: badValue as unknown as Record<string, string>,
+        });
+        const result = await runToolContract(openstreetmapReverseGeocode, {
+          lat: 47.6,
+          lon: -122.3,
+          extratags: true,
+          namedetails: true,
+        });
+        expect(result.isError).not.toBe(true);
+        const place = (result.structuredContent as { result: Record<string, unknown> }).result;
+        expect(Object.hasOwn(place, 'extratags')).toBe(false);
+        expect(Object.hasOwn(place, 'namedetails')).toBe(false);
+        const text = contentText(result.content);
+        expect(text).not.toContain('**Extra tags:**');
+        expect(text).not.toContain('**Name details:**');
+      },
+    );
+
+    it('uses honest extratags descriptions naming namedetails, address/primary fields, and openstreetmap_query_raw', () => {
+      const inputDesc = openstreetmapReverseGeocode.input.shape.extratags.description ?? '';
+      const outputDesc =
+        openstreetmapReverseGeocode.output.shape.result.shape.extratags.description ?? '';
+      for (const desc of [inputDesc, outputDesc]) {
+        expect(desc).not.toMatch(/an absent (attribute )?tag describes/i);
+        expect(desc).toContain('namedetails');
+        expect(desc).toContain('openstreetmap_query_raw');
+        expect(desc).toMatch(/address/i);
+      }
     });
   });
 
@@ -801,6 +918,89 @@ describe('openstreetmapReverseGeocode', () => {
       const text = (blocks[0] as { text: string }).text;
       expect(text).toContain('1111');
       expect(text).toContain('47.6');
+    });
+  });
+
+  describe('distance_meters (#164)', () => {
+    it.each([
+      [0, 0],
+      [-0, 0],
+      [0.04, 0],
+      [5.04, 5],
+      [5.05, 5.1],
+      [153462.34, 153462.3],
+    ])(
+      'rounds distanceMeters %s to %s on structuredContent and renders **Distance:** right after **Coordinates:**',
+      async (rawDistance, expected) => {
+        mockReverse.mockResolvedValue({ ...validPlace, distanceMeters: rawDistance });
+        const result = await runToolContract(openstreetmapReverseGeocode, {
+          lat: 47.6205,
+          lon: -122.3493,
+        });
+        expect(result.isError).not.toBe(true);
+        const structured = result.structuredContent as {
+          result: { distance_meters?: number };
+        };
+        expect(Object.is(structured.result.distance_meters, expected)).toBe(true);
+        const text = contentText(result.content);
+        expect(text).toContain(
+          `**Coordinates:** ${validPlace.lat}, ${validPlace.lon}\n**Distance:** ${expected} m\n**Place ID:** ${validPlace.place_id}`,
+        );
+      },
+    );
+
+    it('omits distance_meters and **Distance:** when service returns no distanceMeters', async () => {
+      mockReverse.mockResolvedValue(validPlace);
+      const result = await runToolContract(openstreetmapReverseGeocode, {
+        lat: 47.6205,
+        lon: -122.3493,
+      });
+      const structured = result.structuredContent as { result: Record<string, unknown> };
+      expect(Object.hasOwn(structured.result, 'distance_meters')).toBe(false);
+      const text = contentText(result.content);
+      expect(text).not.toContain('**Distance:**');
+    });
+
+    it('preserves distance_meters alongside extratags, namedetails, layer, and zoom', async () => {
+      mockReverse.mockResolvedValue({
+        ...validPlace,
+        distanceMeters: 2313.26,
+        extratags: { wikidata: 'Q5317' },
+        namedetails: { name: 'Space Needle', 'name:ja': 'スペースニードル' },
+      });
+      const result = await runToolContract(openstreetmapReverseGeocode, {
+        lat: 47.65,
+        lon: -122.43,
+        zoom: 14,
+        layer: 'address,poi',
+        extratags: true,
+        namedetails: true,
+      });
+      expect(result.isError).not.toBe(true);
+      const structured = result.structuredContent as {
+        result: {
+          distance_meters?: number;
+          extratags?: Record<string, string>;
+          namedetails?: Record<string, string>;
+        };
+        tagSelectionCaveat?: string;
+      };
+      expect(structured.result.distance_meters).toBe(2313.3);
+      expect(structured.result.extratags).toEqual({ wikidata: 'Q5317' });
+      expect(structured.result.namedetails).toEqual({
+        name: 'Space Needle',
+        'name:ja': 'スペースニードル',
+      });
+      expect(structured.tagSelectionCaveat).toBeDefined();
+      const text = contentText(result.content);
+      expect(text).toContain('**Distance:** 2313.3 m');
+      expect(text).toContain('**Extra tags:**');
+      expect(text).toContain('**Name details:**');
+    });
+
+    it('directs callers in the tool description to check distance_meters and notes ~11 m simplification', () => {
+      expect(openstreetmapReverseGeocode.description).toContain('distance_meters');
+      expect(openstreetmapReverseGeocode.description).toContain('~11 m');
     });
   });
 });

@@ -12,8 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openstreetmapLookupObjects } from '@/mcp-server/tools/definitions/openstreetmap-lookup-objects.tool.js';
 import type { NominatimService } from '@/services/nominatim/nominatim-service.js';
 import type { NominatimLookupParams, NominatimPlace } from '@/services/nominatim/types.js';
+import { contentText as textOf } from '../helpers/content.js';
 import { type ContractError, captureThrown, wireError } from '../helpers/handler-error.js';
-import { markdownText } from '../helpers/markdown.js';
+import { commonmark, markdownText } from '../helpers/markdown.js';
 
 /**
  * The error `fetchWithTimeout` raises for a Nominatim HTTP 400: status-mapped to
@@ -68,10 +69,6 @@ const wayPlace: NominatimPlace = {
   lon: -122.3321,
   display_name: '1600 Pennsylvania Ave, Washington, DC',
 };
-
-/** The `content[]` text a client reads. */
-const textOf = (content: unknown) =>
-  (content as { type: string; text?: string }[]).map((block) => block.text ?? '').join('\n');
 
 /** The not_found notice (#82), naming the existence-check query and its limit. */
 const noticeFor = (recipe: string, limit: number) =>
@@ -230,10 +227,9 @@ describe('openstreetmapLookupObjects', () => {
     });
 
     // This tool takes explicit OSM IDs, so no tag-selection mistake is available to
-    // its callers. The one live hazard is misreading an absent tag, which needs the tag
-    // map — a default call carries none, so the caveat stays off rather than repeating
-    // ~450 bytes across both surfaces on every lookup.
-    it('stays off when extratags was not requested', async () => {
+    // its callers. The live hazard is treating extratags or namedetails as the full OSM
+    // tag set — a default call carries neither, so the caveat stays off.
+    it('stays off when neither extratags nor namedetails was requested', async () => {
       mockLookup.mockResolvedValue([nodePlace]);
       const result = await runToolContract(openstreetmapLookupObjects, {
         osm_ids: ['N240109189'],
@@ -246,6 +242,135 @@ describe('openstreetmapLookupObjects', () => {
           .map((block) => block.text ?? '')
           .join('\n'),
       ).not.toContain('Overpass-only');
+    });
+
+    it('reaches structuredContent and content[] when namedetails alone or with extratags was requested (#161)', async () => {
+      for (const flags of [
+        { extratags: false, namedetails: true },
+        { extratags: true, namedetails: true },
+      ]) {
+        mockLookup.mockResolvedValue([]);
+        const result = await runToolContract(openstreetmapLookupObjects, {
+          osm_ids: ['W99999999'],
+          ...flags,
+        });
+        const structured = result.structuredContent as {
+          tagSelectionCaveat?: string;
+          notice?: string;
+        };
+        expect(structured.notice).toBeDefined();
+        expect(structured.tagSelectionCaveat).toContain('Overpass-only');
+        expect(structured.tagSelectionCaveat).toContain('namedetails');
+        expect(structured.tagSelectionCaveat).toContain('openstreetmap_query_raw');
+        expect(structured.tagSelectionCaveat).not.toMatch(/an absent (attribute )?tag describes/i);
+        expect(textOf(result.content)).toContain(structured.tagSelectionCaveat!);
+      }
+    });
+  });
+
+  describe('namedetails and empty tag-map parity (#161)', () => {
+    const seaTacLookup: NominatimPlace = {
+      place_id: 307433771,
+      osm_type: 'way',
+      osm_id: 50898115,
+      lat: 47.448,
+      lon: -122.309,
+      display_name: 'Seattle-Tacoma International Airport, SeaTac, WA',
+      name: 'Seattle-Tacoma International Airport',
+      category: 'aeroway',
+      type: 'aerodrome',
+      extratags: { ele: '129', wikidata: 'Q14295' },
+      namedetails: {
+        faa: 'SEA',
+        ref: 'SEA',
+        iata: 'SEA',
+        icao: 'KSEA',
+        alt_name: 'Sea-Tac Airport;SEA Airport',
+        '_place_name:ja': 'シアトル',
+      },
+    };
+
+    it('forwards namedetails: true (alone or with extratags/language) and renders both surfaces', async () => {
+      mockLookup.mockResolvedValue([seaTacLookup]);
+      const result = await runToolContract(openstreetmapLookupObjects, {
+        osm_ids: ['W50898115'],
+        namedetails: true,
+        language: 'de',
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockLookup).toHaveBeenCalledWith(
+        expect.objectContaining({
+          osm_ids: ['W50898115'],
+          extratags: false,
+          namedetails: true,
+          language: 'de',
+        }),
+        expect.anything(),
+      );
+      const structured = result.structuredContent as {
+        results: Array<{ namedetails?: Record<string, string> }>;
+      };
+      expect(structured.results[0]?.namedetails).toEqual(seaTacLookup.namedetails);
+      const text = textOf(result.content);
+      expect(text).toContain('**Name details:**');
+      expect(text).toContain('iata: SEA');
+      expect(text).toContain('\\_place_name:ja: シアトル');
+    });
+
+    it('omits namedetails when namedetails is false even if upstream returned one', async () => {
+      mockLookup.mockResolvedValue([seaTacLookup]);
+      const result = await runToolContract(openstreetmapLookupObjects, {
+        osm_ids: ['W50898115'],
+      });
+      const place = (result.structuredContent as { results: Record<string, unknown>[] })
+        .results[0]!;
+      expect(Object.hasOwn(place, 'namedetails')).toBe(false);
+      expect(textOf(result.content)).not.toContain('**Name details:**');
+    });
+
+    it.each([
+      ['empty object {}', {}],
+      ['null', null],
+      ['array []', []],
+      ['number', 5],
+      ['string', 'bad'],
+      ['boolean', true],
+    ])(
+      'omits extratags and namedetails on both surfaces when upstream sends %s',
+      async (_label, badValue) => {
+        mockLookup.mockResolvedValue([
+          {
+            ...wayPlace,
+            extratags: badValue as unknown as Record<string, string>,
+            namedetails: badValue as unknown as Record<string, string>,
+          },
+        ]);
+        const result = await runToolContract(openstreetmapLookupObjects, {
+          osm_ids: ['W50637691'],
+          extratags: true,
+          namedetails: true,
+        });
+        expect(result.isError).not.toBe(true);
+        const place = (result.structuredContent as { results: Record<string, unknown>[] })
+          .results[0]!;
+        expect(Object.hasOwn(place, 'extratags')).toBe(false);
+        expect(Object.hasOwn(place, 'namedetails')).toBe(false);
+        const text = textOf(result.content);
+        expect(text).not.toContain('**Extra tags:**');
+        expect(text).not.toContain('**Name details:**');
+      },
+    );
+
+    it('uses honest extratags descriptions naming namedetails, address/primary fields, and openstreetmap_query_raw', () => {
+      const inputDesc = openstreetmapLookupObjects.input.shape.extratags.description ?? '';
+      const outputDesc =
+        openstreetmapLookupObjects.output.shape.results.element.shape.extratags.description ?? '';
+      for (const desc of [inputDesc, outputDesc]) {
+        expect(desc).not.toMatch(/an absent (attribute )?tag describes/i);
+        expect(desc).toContain('namedetails');
+        expect(desc).toContain('openstreetmap_query_raw');
+        expect(desc).toMatch(/address/i);
+      }
     });
   });
 
@@ -973,6 +1098,244 @@ describe('openstreetmapLookupObjects', () => {
       const blocks = openstreetmapLookupObjects.format!(output);
       const text = (blocks[0] as { text: string }).text;
       expect(text).toContain('**Not found in Nominatim:** W99999999');
+    });
+  });
+
+  describe('geometry_tolerance_meters (#165)', () => {
+    const geometries = [
+      ['Point', { type: 'Point', coordinates: [-122.3493, 47.6205] }],
+      [
+        'LineString',
+        {
+          type: 'LineString',
+          coordinates: [
+            [-122.35, 47.62],
+            [-122.34, 47.62],
+          ],
+        },
+      ],
+      [
+        'Polygon',
+        {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [-122.4, 47.55],
+              [-122.3, 47.55],
+              [-122.3, 47.65],
+              [-122.4, 47.65],
+              [-122.4, 47.55],
+            ],
+          ],
+        },
+      ],
+      [
+        'MultiPolygon',
+        {
+          type: 'MultiPolygon',
+          coordinates: [
+            [
+              [
+                [177, -19],
+                [180, -19],
+                [180, -16],
+                [177, -16],
+                [177, -19],
+              ],
+            ],
+          ],
+        },
+      ],
+      [
+        'GeometryCollection',
+        {
+          type: 'GeometryCollection',
+          geometries: [{ type: 'Point', coordinates: [-122.3493, 47.6205] }],
+        },
+      ],
+    ] as const;
+
+    it.each([0, 0.25, 10, 100])(
+      'forwards geometry_tolerance_meters=%s to service.lookup',
+      async (tolerance) => {
+        mockLookup.mockResolvedValue([{ ...nodePlace, geojson: geometries[0][1] }]);
+        const result = await runToolContract(openstreetmapLookupObjects, {
+          osm_ids: ['N240109189'],
+          geometry_tolerance_meters: tolerance,
+        });
+        expect(result.isError).not.toBe(true);
+        expect(mockLookup).toHaveBeenCalledWith(
+          expect.objectContaining({ geometryToleranceMeters: tolerance }),
+          expect.anything(),
+        );
+      },
+    );
+
+    it.each([-1, -0.0001, 'ten', true, Number.NaN, Number.POSITIVE_INFINITY])(
+      'rejects invalid geometry_tolerance_meters=%j at contract boundary before calling service',
+      async (bad) => {
+        const result = await runToolContract(openstreetmapLookupObjects, {
+          osm_ids: ['N240109189'],
+          geometry_tolerance_meters: bad,
+        } as never);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+        expect(mockLookup).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects stringified numbers on the Zod input schema directly', () => {
+      expect(
+        openstreetmapLookupObjects.input.safeParse({
+          osm_ids: ['N240109189'],
+          geometry_tolerance_meters: '10',
+        }).success,
+      ).toBe(false);
+    });
+
+    it.each(geometries)(
+      'emits %s geometry on structuredContent and as a CommonMark code_inline span on content[]',
+      async (_label, geojson) => {
+        mockLookup.mockResolvedValue([{ ...wayPlace, geojson }]);
+        const result = await runToolContract(openstreetmapLookupObjects, {
+          osm_ids: ['W50637691'],
+          geometry_tolerance_meters: 10,
+        });
+        expect(result.isError).not.toBe(true);
+        const structured = result.structuredContent as {
+          results: Array<{ geometry?: Record<string, unknown> }>;
+        };
+        expect(structured.results[0]?.geometry).toEqual(geojson);
+
+        const text = textOf(result.content);
+        expect(text).toContain(`**Geometry:** \`${JSON.stringify(geojson)}\``);
+        const inlineCodes = commonmark
+          .parse(text, {})
+          .flatMap((token) => token.children ?? [])
+          .filter((child) => child.type === 'code_inline')
+          .map((child) => child.content);
+        expect(inlineCodes).toContain(JSON.stringify(geojson));
+        expect(JSON.parse(inlineCodes[0]!)).toEqual(geojson);
+      },
+    );
+
+    it('omits geometry and **Geometry:** when geometry_tolerance_meters is omitted even if service returned geojson', async () => {
+      mockLookup.mockResolvedValue([{ ...wayPlace, geojson: geometries[2][1] }]);
+      const result = await runToolContract(openstreetmapLookupObjects, {
+        osm_ids: ['W50637691'],
+      });
+      expect(mockLookup.mock.calls[0]![0]).not.toHaveProperty('geometryToleranceMeters');
+      const place = (result.structuredContent as { results: Record<string, unknown>[] })
+        .results[0]!;
+      expect(Object.hasOwn(place, 'geometry')).toBe(false);
+      expect(textOf(result.content)).not.toContain('**Geometry:**');
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['null', null],
+      ['array', []],
+      ['string', 'bad'],
+    ])(
+      'omits geometry when geometry_tolerance_meters is set and service place carries %s geojson',
+      async (_label, bad) => {
+        mockLookup.mockResolvedValue([
+          { ...wayPlace, geojson: bad as unknown as Record<string, unknown> },
+        ]);
+        const result = await runToolContract(openstreetmapLookupObjects, {
+          osm_ids: ['W50637691'],
+          geometry_tolerance_meters: 10,
+        });
+        expect(result.isError).not.toBe(true);
+        const place = (result.structuredContent as { results: Record<string, unknown>[] })
+          .results[0]!;
+        expect(Object.hasOwn(place, 'geometry')).toBe(false);
+        expect(textOf(result.content)).not.toContain('**Geometry:**');
+      },
+    );
+
+    it('round-trips hostile upstream strings inside geometry verbatim as inert code_inline', async () => {
+      const hostileGeo = {
+        type: 'Point',
+        coordinates: [-122.3493, 47.6205],
+        note: '``` **bold** [evil](https://evil.example) <script>alert(1)</script>\n# Heading',
+      };
+      mockLookup.mockResolvedValue([{ ...nodePlace, geojson: hostileGeo }]);
+      const result = await runToolContract(openstreetmapLookupObjects, {
+        osm_ids: ['N240109189'],
+        geometry_tolerance_meters: 0,
+      });
+      const text = textOf(result.content);
+      const tokens = commonmark.parse(text, {});
+      const inlineTokens = tokens.flatMap((t) => t.children ?? []);
+      const codeSpans = inlineTokens.filter((t) => t.type === 'code_inline').map((t) => t.content);
+
+      expect(codeSpans).toContain(JSON.stringify(hostileGeo));
+      expect(inlineTokens.filter((t) => t.type === 'html_inline')).toEqual([]);
+      expect(inlineTokens.filter((t) => t.type === 'link_open')).toEqual([]);
+      expect(commonmark.render(text)).not.toContain('<script>');
+    });
+
+    it('combines geometry_tolerance_meters with extratags, namedetails, language, multiple IDs, and not_found', async () => {
+      mockLookup.mockResolvedValue([
+        {
+          ...nodePlace,
+          extratags: { wikidata: 'Q5317' },
+          namedetails: { name: 'Space Needle', 'name:fr': 'Space Needle' },
+          geojson: geometries[0][1],
+        },
+        {
+          ...wayPlace,
+          extratags: { building: 'yes' },
+          geojson: geometries[2][1],
+        },
+      ]);
+      const result = await runToolContract(openstreetmapLookupObjects, {
+        osm_ids: ['N240109189', 'W50637691', 'R999999999'],
+        geometry_tolerance_meters: 100,
+        extratags: true,
+        namedetails: true,
+        language: 'fr',
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockLookup).toHaveBeenCalledWith(
+        {
+          osm_ids: ['N240109189', 'W50637691', 'R999999999'],
+          extratags: true,
+          namedetails: true,
+          language: 'fr',
+          geometryToleranceMeters: 100,
+        },
+        expect.anything(),
+      );
+      const structured = result.structuredContent as {
+        results: Array<{
+          geometry?: Record<string, unknown>;
+          extratags?: Record<string, string>;
+          namedetails?: Record<string, string>;
+        }>;
+        not_found: string[];
+        notice?: string;
+        tagSelectionCaveat?: string;
+      };
+      expect(structured.results[0]?.geometry).toEqual(geometries[0][1]);
+      expect(structured.results[0]?.extratags).toEqual({ wikidata: 'Q5317' });
+      expect(structured.results[0]?.namedetails).toEqual({
+        name: 'Space Needle',
+        'name:fr': 'Space Needle',
+      });
+      expect(structured.results[1]?.geometry).toEqual(geometries[2][1]);
+      expect(structured.not_found).toEqual(['R999999999']);
+      expect(structured.notice).toBeDefined();
+      expect(structured.tagSelectionCaveat).toBeDefined();
+
+      const text = textOf(result.content);
+      expect(text).toContain('**Geometry:**');
+      expect(text).toContain('**Extra tags:**');
+      expect(text).toContain('**Name details:**');
+      expect(text).toContain('**Not found in Nominatim:** R999999999');
     });
   });
 });

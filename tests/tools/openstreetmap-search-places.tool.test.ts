@@ -13,6 +13,7 @@ import { nominatimLanguageInput } from '@/mcp-server/tools/definitions/openstree
 import { openstreetmapSearchPlaces } from '@/mcp-server/tools/definitions/openstreetmap-search-places.tool.js';
 import type { NominatimService } from '@/services/nominatim/nominatim-service.js';
 import type { NominatimPlace, NominatimSearchParams } from '@/services/nominatim/types.js';
+import { contentText } from '../helpers/content.js';
 import { type ContractError, captureThrown, wireError } from '../helpers/handler-error.js';
 import { markdownText, quotedNotice } from '../helpers/markdown.js';
 
@@ -27,14 +28,6 @@ function nominatimBadRequest(message: string): McpError {
     body: JSON.stringify({ error: { code: 400, message } }),
     errorSource: 'FetchHttpError',
   });
-}
-
-/** Concatenated text of a CallToolResult's content blocks — the surface content[]-only clients read. */
-function contentText(content: unknown): string {
-  return (content as { type: string; text?: string }[])
-    .filter((block) => block.type === 'text')
-    .map((block) => block.text ?? '')
-    .join('\n');
 }
 
 // --- service mock --------------------------------------------------------
@@ -106,7 +99,7 @@ describe('openstreetmapSearchPlaces', () => {
       expect(result.isError).not.toBe(true);
       // Nominatim is asked for one extra match to detect the page boundary.
       expect(mockSearch).toHaveBeenCalledWith(
-        { q: 'Seattle', limit: 6, extratags: false },
+        { q: 'Seattle', limit: 6, extratags: false, namedetails: false },
         expect.anything(),
       );
       expect(result.structuredContent).toMatchObject({ results: [{ place_id: 1234 }] });
@@ -1817,6 +1810,328 @@ describe('openstreetmapSearchPlaces', () => {
       expect((result.structuredContent as { notice: string }).notice).toContain(
         'No matches remain for "Seattle" once the 1 excluded ID is dropped.',
       );
+    });
+  });
+
+  describe('OSM ref and category search characterization (#163)', () => {
+    const box = { west: 2, south: 48, east: 3, north: 49 };
+
+    it('never intercepts a ref-shaped query that returns results (W12)', async () => {
+      const londonW12: NominatimPlace = {
+        place_id: 424242,
+        osm_type: 'relation',
+        osm_id: 195384,
+        lat: 51.5074,
+        lon: -0.2278,
+        display_name: 'W12, London, Greater London, England, United Kingdom',
+        name: 'W12',
+        category: 'boundary',
+        type: 'postal_code',
+      };
+      mockSearch.mockResolvedValue([londonW12]);
+      const result = await runToolContract(openstreetmapSearchPlaces, { query: 'W12' });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        total: 1,
+        results: [{ place_id: 424242, name: 'W12' }],
+      });
+      expect(contentText(result.content)).toContain('W12, London');
+    });
+
+    it.each([
+      [
+        'countrycodes',
+        { query: 'R237385', countrycodes: 'xx' },
+        filteredHint(FILTERED_HINT_COUNTRYCODES),
+      ],
+      ['layer', { query: 'R237385', layer: 'natural' }, filteredHint()],
+      ['featureType', { query: 'R237385', featureType: 'city' }, filteredHint()],
+      [
+        'bounded viewbox',
+        { query: 'R237385', viewbox: box, bounded: true },
+        filteredHint(FILTERED_HINT_VIEWBOX),
+      ],
+    ])(
+      'keeps the #116 filtered hint when a ref-shaped query misses with %s',
+      async (_label, raw, hint) => {
+        mockSearch.mockResolvedValue([]);
+        const err = await wireError(openstreetmapSearchPlaces, raw as never, { tenantId: 'test' });
+        expect(err.data.reason).toBe('no_results');
+        expect(err.data.recovery?.hint).toBe(hint);
+        expect(err.data.recovery?.hint).not.toContain('openstreetmap_lookup_objects');
+      },
+    );
+
+    it('keeps the structured hint when a structured field holds a ref-shaped string', async () => {
+      mockSearch.mockResolvedValue([]);
+      const err = await wireError(
+        openstreetmapSearchPlaces,
+        { city: 'R237385' },
+        { tenantId: 'test' },
+      );
+      expect(err.data.reason).toBe('no_results');
+      expect(err.data.recovery?.hint).toBe(
+        'Check the spelling of city, or send it as a free-form query.',
+      );
+      expect(err.data.recovery?.hint).not.toContain('openstreetmap_lookup_objects');
+    });
+
+    it('preserves #18 intermediate-qualifier guidance in the query description', () => {
+      const description = openstreetmapSearchPlaces.input.shape.query.description ?? '';
+      expect(description).toContain('Beinecke Library, New Haven');
+      expect(description).toContain('Beinecke Library, Yale University, New Haven');
+      expect(description).toContain('Not combinable with the structured address fields');
+    });
+  });
+
+  describe('category phrasing and OSM ref recovery (#163)', () => {
+    const declaredHint = openstreetmapSearchPlaces.errors!.find(
+      (entry) => entry.reason === 'no_results',
+    )!.recovery;
+
+    it('models "in" category phrasing, best-ranked caveat, and openstreetmap_query_bbox with within on query.describe()', () => {
+      const description = openstreetmapSearchPlaces.input.shape.query.description ?? '';
+      expect(description).toContain('"pharmacy in Seattle"');
+      expect(description).toMatch(/best-ranked/i);
+      expect(description).toContain('openstreetmap_query_bbox');
+      expect(description).toContain('within');
+    });
+
+    it('updates declared free-form no_results recovery with "in" category phrasing and openstreetmap_query_bbox while keeping #18', async () => {
+      mockSearch.mockResolvedValue([]);
+      const err = await wireError(
+        openstreetmapSearchPlaces,
+        { query: 'coffee shops in Seattle' },
+        { tenantId: 'test' },
+      );
+      expect(err.data.reason).toBe('no_results');
+      expect(err.data.recovery?.hint).toBe(declaredHint);
+      expect(declaredHint).toContain('intermediate qualifier');
+      expect(declaredHint).toContain('structured address fields');
+      expect(declaredHint).toContain('"pharmacy in Seattle"');
+      expect(declaredHint).toContain('openstreetmap_query_bbox');
+      expect(declaredHint).toContain('within');
+      expect(err.text).toContain(`Recovery: ${declaredHint}`);
+    });
+
+    it.each([
+      ['short relation ref', 'R237385', 'R237385'],
+      ['padded lowercase ref', ' r237385 ', 'R237385'],
+      ['leading-zero node ref', 'N0240109189', 'N240109189'],
+      ['way ref', 'w50898115', 'W50898115'],
+      ['relation path', 'relation/237385', 'R237385'],
+      ['leading-slash mixed-case path', '/Way/50898115', 'W50898115'],
+      ['node path', 'node/240109189', 'N240109189'],
+      ['openstreetmap.org URL', 'https://www.openstreetmap.org/relation/237385', 'R237385'],
+      [
+        'openstreetmap.org URL with query and hash',
+        'https://www.openstreetmap.org/relation/237385?layers=N#map=11/47.61/-122.33',
+        'R237385',
+      ],
+      ['osm.org URL with trailing path', 'https://osm.org/node/240109189/history', 'N240109189'],
+      ['http bare domain URL', 'http://openstreetmap.org/way/50637691', 'W50637691'],
+      ['schemeless osm.org URL', 'osm.org/relation/237385', 'R237385'],
+      ['max 64-bit OSM id', 'N9223372036854775807', 'N9223372036854775807'],
+    ])(
+      'points unfiltered free-form miss on %s (%j) to openstreetmap_lookup_objects with canonical %s',
+      async (_label, query, canonicalRef) => {
+        mockSearch.mockResolvedValue([]);
+        const err = await wireError(openstreetmapSearchPlaces, { query }, { tenantId: 'test' });
+        expect(err.code).toBe(JsonRpcErrorCode.NotFound);
+        expect(err.data.reason).toBe('no_results');
+        expect(err.message).toBe(`No places found for "${query}"`);
+        expect(err.data.recovery?.hint).toContain('openstreetmap_lookup_objects');
+        expect(err.data.recovery?.hint).toContain(`osm_ids: ["${canonicalRef}"]`);
+        expect(err.data.recovery?.hint).not.toContain('intermediate qualifier');
+        expect(err.text).toContain('openstreetmap_lookup_objects');
+        expect(err.text).toContain(`osm_ids: ["${canonicalRef}"]`);
+      },
+    );
+
+    it('still redirects an OSM ref when passed via the q alias', async () => {
+      mockSearch.mockResolvedValue([]);
+      const err = await wireError(openstreetmapSearchPlaces, { q: 'relation/237385' } as never, {
+        tenantId: 'test',
+      });
+      expect(err.data.reason).toBe('no_results');
+      expect(err.data.recovery?.hint).toContain('openstreetmap_lookup_objects');
+      expect(err.data.recovery?.hint).toContain('osm_ids: ["R237385"]');
+    });
+
+    it('still redirects an OSM ref when only non-narrowing options (bias viewbox, blank countrycodes/layer) are set', async () => {
+      mockSearch.mockResolvedValue([]);
+      const err = await wireError(
+        openstreetmapSearchPlaces,
+        {
+          query: 'R237385',
+          viewbox: { west: -123, south: 47, east: -122, north: 48 },
+          countrycodes: '  ',
+          layer: '',
+        },
+        { tenantId: 'test' },
+      );
+      expect(err.data.reason).toBe('no_results');
+      expect(err.data.recovery?.hint).toContain('openstreetmap_lookup_objects');
+      expect(err.data.recovery?.hint).toContain('osm_ids: ["R237385"]');
+    });
+
+    it.each([
+      ['out-of-range id', 'N99999999999999999999'],
+      ['one past 64-bit max', 'N9223372036854775808'],
+      ['substring ref with place name', 'R237385 Seattle'],
+      ['prefix text before ref', 'near R237385'],
+      ['non-OSM host URL', 'https://example.com/relation/237385'],
+    ])(
+      'keeps the declared free-form hint for %s (%j) without redirecting to lookup',
+      async (_label, query) => {
+        mockSearch.mockResolvedValue([]);
+        const err = await wireError(openstreetmapSearchPlaces, { query }, { tenantId: 'test' });
+        expect(err.data.reason).toBe('no_results');
+        expect(err.data.recovery?.hint).toBe(declaredHint);
+        expect(err.data.recovery?.hint).not.toContain('openstreetmap_lookup_objects');
+      },
+    );
+  });
+
+  describe('namedetails, empty tag-map parity, and honest caveat prose (#161)', () => {
+    const seaTacPlace: NominatimPlace = {
+      ...richPlace,
+      osm_type: 'way',
+      osm_id: 50898115,
+      name: 'Seattle-Tacoma International Airport',
+      extratags: { ele: '129', wikidata: 'Q14295' },
+      namedetails: {
+        faa: 'SEA',
+        ref: 'SEA',
+        iata: 'SEA',
+        icao: 'KSEA',
+        alt_name: 'Sea-Tac Airport;SEA Airport',
+        '_place_name:ja': 'シアトル',
+      },
+    };
+
+    it('forwards namedetails: true and returns namedetails on structuredContent and content[]', async () => {
+      mockSearch.mockResolvedValue([seaTacPlace]);
+      const result = await runToolContract(openstreetmapSearchPlaces, {
+        query: 'Sea-Tac',
+        namedetails: true,
+        language: 'en',
+        exclude_place_ids: ['N1'],
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          q: 'Sea-Tac',
+          namedetails: true,
+          extratags: false,
+          language: 'en',
+          excludePlaceIds: ['N1'],
+        }),
+        expect.anything(),
+      );
+      const structured = result.structuredContent as {
+        results: Array<{ namedetails?: Record<string, string> }>;
+      };
+      expect(structured.results[0]?.namedetails).toEqual(seaTacPlace.namedetails);
+      const text = contentText(result.content);
+      expect(text).toContain('**Name details:**');
+      expect(text).toContain('iata: SEA');
+      expect(text).toContain('\\_place_name:ja: シアトル');
+      expect(markdownText(text)).toContain('_place_name:ja: シアトル');
+    });
+
+    it('forwards namedetails: true alongside extratags: true and returns both maps on both surfaces', async () => {
+      mockSearch.mockResolvedValue([seaTacPlace]);
+      const result = await runToolContract(openstreetmapSearchPlaces, {
+        query: 'Sea-Tac',
+        extratags: true,
+        namedetails: true,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ q: 'Sea-Tac', extratags: true, namedetails: true }),
+        expect.anything(),
+      );
+      const structured = result.structuredContent as {
+        results: Array<{
+          extratags?: Record<string, string>;
+          namedetails?: Record<string, string>;
+        }>;
+      };
+      expect(structured.results[0]?.extratags).toEqual(seaTacPlace.extratags);
+      expect(structured.results[0]?.namedetails).toEqual(seaTacPlace.namedetails);
+      const text = contentText(result.content);
+      expect(text).toContain('**Extra tags:**');
+      expect(text).toContain('**Name details:**');
+    });
+
+    it('omits namedetails when namedetails is false even if upstream returned one', async () => {
+      mockSearch.mockResolvedValue([seaTacPlace]);
+      const result = await runToolContract(openstreetmapSearchPlaces, {
+        query: 'Sea-Tac',
+        namedetails: false,
+      });
+      const place = (result.structuredContent as { results: Record<string, unknown>[] })
+        .results[0]!;
+      expect(Object.hasOwn(place, 'namedetails')).toBe(false);
+      expect(contentText(result.content)).not.toContain('**Name details:**');
+    });
+
+    it.each([
+      ['empty object {}', {}],
+      ['null', null],
+      ['array []', []],
+      ['number', 5],
+      ['string', 'bad'],
+      ['boolean', true],
+    ])(
+      'omits extratags and namedetails on both surfaces when upstream sends %s',
+      async (_label, badValue) => {
+        mockSearch.mockResolvedValue([
+          {
+            ...minimalPlace,
+            extratags: badValue as unknown as Record<string, string>,
+            namedetails: badValue as unknown as Record<string, string>,
+          },
+        ]);
+        const result = await runToolContract(openstreetmapSearchPlaces, {
+          query: 'Seattle',
+          extratags: true,
+          namedetails: true,
+        });
+        expect(result.isError).not.toBe(true);
+        const place = (result.structuredContent as { results: Record<string, unknown>[] })
+          .results[0]!;
+        expect(Object.hasOwn(place, 'extratags')).toBe(false);
+        expect(Object.hasOwn(place, 'namedetails')).toBe(false);
+        const text = contentText(result.content);
+        expect(text).not.toContain('**Extra tags:**');
+        expect(text).not.toContain('**Name details:**');
+      },
+    );
+
+    it('emits an honest caveat and extratags descriptions naming namedetails, address/main fields, and openstreetmap_query_raw', async () => {
+      mockSearch.mockResolvedValue([richPlace]);
+      const result = await runToolContract(openstreetmapSearchPlaces, {
+        query: 'Space Needle',
+        extratags: true,
+      });
+      const caveat = (result.structuredContent as { tagSelectionCaveat?: string })
+        .tagSelectionCaveat!;
+      expect(caveat).not.toMatch(/an absent (attribute )?tag describes/i);
+      expect(caveat).toContain('namedetails');
+      expect(caveat).toContain('openstreetmap_query_raw');
+      expect(caveat).toMatch(/address/i);
+
+      const inputDesc = openstreetmapSearchPlaces.input.shape.extratags.description ?? '';
+      const outputDesc =
+        openstreetmapSearchPlaces.output.shape.results.element.shape.extratags.description ?? '';
+      for (const desc of [inputDesc, outputDesc]) {
+        expect(desc).not.toMatch(/an absent (attribute )?tag describes/i);
+        expect(desc).toContain('namedetails');
+        expect(desc).toContain('openstreetmap_query_raw');
+        expect(desc).toMatch(/address/i);
+      }
     });
   });
 

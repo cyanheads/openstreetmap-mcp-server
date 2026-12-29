@@ -8,7 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline as escapeMarkdownText } from '@cyanheads/mcp-ts-core/utils';
 import { failNominatimRequest, nominatimErrors } from '@/services/nominatim/nominatim-error.js';
 import { getNominatimService } from '@/services/nominatim/nominatim-service.js';
-import { appendPlaceLines } from './openstreetmap-format.js';
+import { appendPlaceLines, nonEmptyStringMap } from './openstreetmap-format.js';
 import {
   languageNotice,
   NOMINATIM_LAYER_MESSAGE,
@@ -18,7 +18,7 @@ import {
   nominatimAddressTypeOutput,
   nominatimLanguageInput,
 } from './openstreetmap-nominatim-input.js';
-import { TAG_SELECTION_CAVEAT, tagSelectionCaveatOnExtratags } from './openstreetmap-tag-caveat.js';
+import { TAG_SELECTION_CAVEAT, tagSelectionCaveatOnDetails } from './openstreetmap-tag-caveat.js';
 
 const ATTRIBUTION = 'Data © OpenStreetMap contributors, ODbL 1.0';
 
@@ -45,7 +45,7 @@ function noCoverageHint(zoom: number, layer: string | undefined): string {
 export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode', {
   title: 'Reverse geocode coordinates to an address',
   description:
-    'Convert a latitude/longitude pair to the nearest address or named place via Nominatim. The result is the closest indexed OSM object at the requested zoom (18 building, 10 city), which in dense areas can be a neighbouring feature rather than the one containing the coordinate; proximity and layer pick it, never an OSM attribute tag, so find features by tag with openstreetmap_query_nearby, openstreetmap_query_bbox, or openstreetmap_query_raw.',
+    'Convert a latitude/longitude pair to the nearest address or named place via Nominatim. The result is the closest indexed OSM object at the requested zoom (18 building, 10 city), which in dense areas can be a neighbouring feature rather than the one containing the coordinate; check distance_meters (measured against geometry simplified to ~11 m) before treating the result as the address of the point. Proximity and layer pick it, never an OSM attribute tag, so find features by tag with openstreetmap_query_nearby, openstreetmap_query_bbox, or openstreetmap_query_raw.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { latitude: 'lat', longitude: 'lon' },
 
@@ -79,7 +79,13 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
       .boolean()
       .default(false)
       .describe(
-        "Include the matched object's extra OSM tags — contact and metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). An absent tag describes that object, not OpenStreetMap.",
+        'Include extra OSM tags — contact/metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Omits alternate names/codes (use namedetails), address/primary tags (returned in their own fields), and keys Nominatim drops at import; use openstreetmap_query_raw for the full OSM tag set.',
+      ),
+    namedetails: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include alternate names, translations, and reference codes (alt_name, official_name, name:*, ref, iata, icao, ISO3166-2) that Nominatim separates from extratags. Can be large for major places (hundreds of translations).',
       ),
     language: nominatimLanguageInput,
   }),
@@ -97,6 +103,12 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
           ),
         lat: z.number().describe('Latitude in WGS84 decimal degrees.'),
         lon: z.number().describe('Longitude in WGS84 decimal degrees.'),
+        distance_meters: z
+          .number()
+          .optional()
+          .describe(
+            'Great-circle distance in meters from the requested coordinates to the nearest point of the matched object (geometry simplified to ~11 m), rounded to 0.1 m: 0 inside a Polygon or MultiPolygon (excluding interior holes), never 0 for a LineString unless the point lies on the line. Omitted when upstream geometry is absent or unmeasurable.',
+          ),
         display_name: z.string().describe('Full human-readable address.'),
         name: z.string().optional().describe('Feature name when the object is named.'),
         category: z
@@ -119,19 +131,25 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
           .record(z.string(), z.string())
           .optional()
           .describe(
-            'Extra OSM tags this object carries — contact and metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Present only when extratags was requested; an absent tag describes this object, not OpenStreetMap.',
+            'Extra OSM tags Nominatim imported — contact/metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Present only when requested and non-empty; omits alternate names/codes (namedetails), address/primary tags (in their own fields), and unimported keys — use openstreetmap_query_raw for the full OSM tag set.',
+          ),
+        namedetails: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe(
+            'Alternate names, translations, and reference codes (alt_name, official_name, name:*, ref, iata, icao, ISO3166-2). Present only when namedetails was requested and non-empty; omits address/primary tags, extratags, and unimported keys — use openstreetmap_query_raw for the full OSM tag set.',
           ),
       })
       .describe('The closest matching OSM object at the given coordinates.'),
     attribution: z.string().describe('Required data attribution.'),
   }),
 
-  // Agent-facing context: on calls that requested extratags, the disclosure that tags
-  // decorate the matched object but never select it. Reaches structuredContent and
-  // content[] alike.
+  // Agent-facing context: on calls that requested extratags or namedetails, the disclosure
+  // that tags decorate the matched object rather than selecting it and are only a subset of
+  // its OSM tags. Reaches structuredContent and content[] alike.
   enrichment: {
     languageNotice,
-    tagSelectionCaveat: tagSelectionCaveatOnExtratags,
+    tagSelectionCaveat: tagSelectionCaveatOnDetails,
   },
 
   // #63: without a label the caveat rendered under its raw camelCase key. The label
@@ -165,6 +183,7 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
           lon: input.lon,
           zoom: input.zoom,
           extratags: input.extratags,
+          namedetails: input.namedetails,
           ...(input.layer?.trim() ? { layer: input.layer } : {}),
           ...(input.language?.trim() ? { language: input.language } : {}),
         },
@@ -183,9 +202,18 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
 
     ctx.log.info('Reverse geocode result', { display_name: raw.display_name });
 
-    // Only when tags were asked for — the caveat qualifies extratags, so a response
-    // carrying none has nothing for it to qualify.
-    if (input.extratags) ctx.enrich({ tagSelectionCaveat: TAG_SELECTION_CAVEAT });
+    // Only when tags or name details were asked for — the caveat qualifies those maps, so a
+    // default call carrying neither has nothing for it to qualify.
+    if (input.extratags || input.namedetails) {
+      ctx.enrich({ tagSelectionCaveat: TAG_SELECTION_CAVEAT });
+    }
+
+    const extratags = nonEmptyStringMap(raw.extratags);
+    const namedetails = input.namedetails ? nonEmptyStringMap(raw.namedetails) : undefined;
+    const distanceMeters =
+      raw.distanceMeters !== undefined && Number.isFinite(raw.distanceMeters)
+        ? Math.round(raw.distanceMeters * 10) / 10 || 0
+        : undefined;
 
     return {
       result: {
@@ -194,6 +222,7 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
         ...(raw.osm_id !== undefined ? { osm_id: raw.osm_id } : {}),
         lat: raw.lat,
         lon: raw.lon,
+        ...(distanceMeters !== undefined ? { distance_meters: distanceMeters } : {}),
         display_name: raw.display_name,
         ...(raw.name ? { name: raw.name } : {}),
         ...(raw.category ? { category: raw.category } : {}),
@@ -201,7 +230,8 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
         ...nominatimAddressTypeEntry(raw.addresstype),
         ...(raw.address ? { address: raw.address } : {}),
         ...(raw.boundingbox ? { boundingbox: raw.boundingbox } : {}),
-        ...(raw.extratags ? { extratags: raw.extratags } : {}),
+        ...(extratags ? { extratags } : {}),
+        ...(namedetails ? { namedetails } : {}),
       },
       attribution: ATTRIBUTION,
     };
@@ -216,6 +246,9 @@ export const openstreetmapReverseGeocode = tool('openstreetmap_reverse_geocode',
       );
     lines.push(`**Address:** ${escapeMarkdownText(r.display_name)}`);
     lines.push(`**Coordinates:** ${r.lat}, ${r.lon}`);
+    if (r.distance_meters !== undefined) {
+      lines.push(`**Distance:** ${r.distance_meters} m`);
+    }
     lines.push(`**Place ID:** ${r.place_id}`);
     appendPlaceLines(lines, r);
     lines.push('');

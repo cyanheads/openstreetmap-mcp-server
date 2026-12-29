@@ -137,6 +137,466 @@ describe('NominatimService', () => {
     });
   });
 
+  describe('extratags forwarding and cache separation (characterization)', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      service.dispose();
+      vi.useRealTimers();
+    });
+
+    it('sends extratags=1 on search, reverse, and lookup only when requested, with distinct cache keys', async () => {
+      const ctx = createMockContext({ tenantId: 'test' });
+
+      await service.lookup({ osm_ids: ['W50898115'] }, ctx);
+      expect(firstRequestUrl().searchParams.has('extratags')).toBe(false);
+
+      // Identical call hits cache with zero additional upstream requests.
+      await service.lookup({ osm_ids: ['W50898115'] }, ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Adding extratags: true misses cache and sends extratags=1.
+      const pending = service.lookup({ osm_ids: ['W50898115'], extratags: true }, ctx);
+      await vi.advanceTimersByTimeAsync(MIN_REQUEST_INTERVAL_MS);
+      await pending;
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(new URL(mockFetch.mock.calls[1]![0] as string).searchParams.get('extratags')).toBe(
+        '1',
+      );
+    });
+
+    it('omits polygon_geojson and polygon_threshold on lookup by default and omits distanceMeters on reverse without geojson', async () => {
+      const ctx = createMockContext({ tenantId: 'char-geo' });
+
+      const lookupPlaces = await service.lookup({ osm_ids: ['R343014'] }, ctx);
+      const lookupUrl = firstRequestUrl();
+      expect(lookupUrl.searchParams.has('polygon_geojson')).toBe(false);
+      expect(lookupUrl.searchParams.has('polygon_threshold')).toBe(false);
+      expect(lookupPlaces).toEqual([]);
+
+      const reversePending = service.reverse({ lat: 42.1669782, lon: 0.8950137 }, ctx);
+      await vi.advanceTimersByTimeAsync(MIN_REQUEST_INTERVAL_MS);
+      const reversePlace = await reversePending;
+      expect('error' in reversePlace).toBe(false);
+      expect(Object.hasOwn(reversePlace, 'distanceMeters')).toBe(false);
+      expect(Object.hasOwn(reversePlace, 'geojson')).toBe(false);
+    });
+  });
+
+  describe('namedetails forwarding, cache separation, and tag-map normalization (#161)', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      service.dispose();
+      vi.useRealTimers();
+    });
+
+    it.each(['search', 'reverse', 'lookup'] as const)(
+      'sends namedetails=1 on /%s only when namedetails is true',
+      async (endpoint) => {
+        const ctx = createMockContext({ tenantId: `nd-${endpoint}` });
+        const call = (namedetails?: boolean) => {
+          if (endpoint === 'search') {
+            return service.search(
+              { q: 'Sea-Tac', limit: 1, ...(namedetails !== undefined ? { namedetails } : {}) },
+              ctx,
+            );
+          }
+          if (endpoint === 'reverse') {
+            return service.reverse(
+              {
+                lat: 47.448,
+                lon: -122.309,
+                ...(namedetails !== undefined ? { namedetails } : {}),
+              },
+              ctx,
+            );
+          }
+          return service.lookup(
+            {
+              osm_ids: ['W50898115'],
+              ...(namedetails !== undefined ? { namedetails } : {}),
+            },
+            ctx,
+          );
+        };
+
+        await call(false);
+        expect(firstRequestUrl().searchParams.has('namedetails')).toBe(false);
+
+        const p2 = call(true);
+        await vi.advanceTimersByTimeAsync(MIN_REQUEST_INTERVAL_MS);
+        await p2;
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(new URL(mockFetch.mock.calls[1]![0] as string).searchParams.get('namedetails')).toBe(
+          '1',
+        );
+      },
+    );
+
+    it('keeps separate cache entries for all extratags x namedetails combinations and hits cache on repeats', async () => {
+      const ctx = createMockContext({ tenantId: 'cache-combo' });
+      const combos: Array<{ extratags: boolean; namedetails: boolean }> = [
+        { extratags: false, namedetails: false },
+        { extratags: true, namedetails: false },
+        { extratags: false, namedetails: true },
+        { extratags: true, namedetails: true },
+      ];
+
+      for (const [index, combo] of combos.entries()) {
+        const req = service.lookup({ osm_ids: ['W50898115'], ...combo }, ctx);
+        if (index > 0) await vi.advanceTimersByTimeAsync(MIN_REQUEST_INTERVAL_MS);
+        await req;
+        expect(mockFetch).toHaveBeenCalledTimes(index + 1);
+        const params = new URL(mockFetch.mock.calls[index]![0] as string).searchParams;
+        expect(params.get('extratags')).toBe(combo.extratags ? '1' : null);
+        expect(params.get('namedetails')).toBe(combo.namedetails ? '1' : null);
+      }
+
+      // Re-running all four combinations hits cache with zero extra upstream requests.
+      for (const combo of combos) {
+        await service.lookup({ osm_ids: ['W50898115'], ...combo }, ctx);
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(4);
+    });
+
+    it('preserves live Sea-Tac and Berlin namedetails keys, including leading-underscore keys', async () => {
+      const wire = JSON.stringify([
+        {
+          place_id: 3001,
+          osm_type: 'way',
+          osm_id: 50898115,
+          lat: '47.4480000',
+          lon: '-122.3090000',
+          display_name: 'Seattle-Tacoma International Airport',
+          extratags: { ele: '129', wikidata: 'Q14295' },
+          namedetails: {
+            faa: 'SEA',
+            ref: 'SEA',
+            iata: 'SEA',
+            icao: 'KSEA',
+            alt_name: 'Sea-Tac Airport;SEA Airport',
+          },
+        },
+        {
+          place_id: 3002,
+          osm_type: 'relation',
+          osm_id: 62422,
+          lat: '52.5170365',
+          lon: '13.3888599',
+          display_name: 'Berlin, Deutschland',
+          namedetails: {
+            name: 'Berlin',
+            ref: 'BE',
+            'ISO3166-2': 'DE-BE',
+            '_place_name:ja': 'ベルリン',
+          },
+        },
+      ]);
+      mockFetch.mockImplementation(async () => new Response(wire, { status: 200 }));
+      const ctx = createMockContext({ tenantId: 'live-shape' });
+      const places = await service.lookup(
+        { osm_ids: ['W50898115', 'R62422'], extratags: true, namedetails: true },
+        ctx,
+      );
+      expect(places[0]?.namedetails).toEqual({
+        faa: 'SEA',
+        ref: 'SEA',
+        iata: 'SEA',
+        icao: 'KSEA',
+        alt_name: 'Sea-Tac Airport;SEA Airport',
+      });
+      expect(places[1]?.namedetails).toEqual({
+        name: 'Berlin',
+        ref: 'BE',
+        'ISO3166-2': 'DE-BE',
+        '_place_name:ja': 'ベルリン',
+      });
+    });
+
+    it.each([
+      ['empty object {}', {}],
+      ['null', null],
+      ['array []', []],
+      ['string', 'unexpected'],
+      ['number', 42],
+      ['boolean', true],
+      ['object with non-string values only', { bad: 123, nil: null }],
+    ])('omits extratags and namedetails when upstream sends %s', async (_label, badValue) => {
+      const wire = JSON.stringify([
+        {
+          place_id: 4001,
+          lat: '47.6000000',
+          lon: '-122.3000000',
+          display_name: 'Unnamed place',
+          extratags: badValue,
+          namedetails: badValue,
+        },
+      ]);
+      mockFetch.mockImplementation(async () => new Response(wire, { status: 200 }));
+      const ctx = createMockContext({ tenantId: `bad-${Math.random()}` });
+      const [place] = await service.lookup(
+        { osm_ids: ['N1'], extratags: true, namedetails: true },
+        ctx,
+      );
+      expect(Object.hasOwn(place!, 'extratags')).toBe(false);
+      expect(Object.hasOwn(place!, 'namedetails')).toBe(false);
+    });
+  });
+
+  describe('reverse distance_meters computation and geojson cache stripping (#164)', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      service.dispose();
+      vi.useRealTimers();
+    });
+
+    it('sends polygon_geojson=1 and polygon_threshold=0.0001 on /reverse, computes distanceMeters, and strips geojson from result and ctx.state cache', async () => {
+      const polygonWire = JSON.stringify({
+        place_id: 9001,
+        osm_type: 'relation',
+        osm_id: 237385,
+        lat: '47.6038321',
+        lon: '-122.3300624',
+        display_name: 'Seattle, King County, Washington, United States',
+        geojson: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [-122.4, 47.55],
+              [-122.25, 47.55],
+              [-122.25, 47.7],
+              [-122.4, 47.7],
+              [-122.4, 47.55],
+            ],
+          ],
+        },
+      });
+      mockFetch.mockImplementation(async () => new Response(polygonWire, { status: 200 }));
+      const ctx = createMockContext({ tenantId: 'rev-164' });
+
+      const first = await service.reverse({ lat: 47.6205, lon: -122.3493 }, ctx);
+      const url = firstRequestUrl();
+      expect(url.searchParams.get('polygon_geojson')).toBe('1');
+      expect(url.searchParams.get('polygon_threshold')).toBe('0.0001');
+
+      expect('error' in first).toBe(false);
+      if (!('error' in first)) {
+        expect(first.distanceMeters).toBe(0);
+        expect(Object.hasOwn(first, 'geojson')).toBe(false);
+      }
+
+      // Inspect ctx.state directly to confirm geojson was stripped before caching.
+      const listed = await ctx.state.list('nominatim/reverse/');
+      expect(listed.items).toHaveLength(1);
+      const cached = await ctx.state.get<{ result: Record<string, unknown> }>(listed.items[0]!.key);
+      expect(cached?.result.distanceMeters).toBe(0);
+      expect(Object.hasOwn(cached!.result, 'geojson')).toBe(false);
+
+      // Repeat call hits cache with zero extra upstream requests and preserves distanceMeters.
+      const second = await service.reverse({ lat: 47.6205, lon: -122.3493 }, ctx);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(second).toEqual(first);
+    });
+
+    it('computes distance to the nearest LineString segment rather than the returned center lat/lon', async () => {
+      const riverWire = JSON.stringify({
+        place_id: 9002,
+        osm_type: 'way',
+        osm_id: 12345,
+        lat: '46.0000000',
+        lon: '-120.0000000',
+        display_name: 'Sample River',
+        geojson: {
+          type: 'LineString',
+          coordinates: [
+            [-122.0, 47.6205],
+            [-122.0, 47.0],
+          ],
+        },
+      });
+      mockFetch.mockImplementation(async () => new Response(riverWire, { status: 200 }));
+      const ctx = createMockContext({ tenantId: 'rev-line' });
+
+      const place = await service.reverse({ lat: 47.6205, lon: -122.3493 }, ctx);
+      expect('error' in place).toBe(false);
+      if (!('error' in place)) {
+        // Nearest point is (-122.0, 47.6205) ~26 km away, not center (-120.0, 46.0) ~254 km away.
+        expect(place.distanceMeters).toBeGreaterThan(25_000);
+        expect(place.distanceMeters).toBeLessThan(28_000);
+        expect(Object.hasOwn(place, 'geojson')).toBe(false);
+      }
+    });
+
+    it.each([
+      ['absent geojson', { place_id: 9003, lat: '47.6', lon: '-122.3', display_name: 'No Geo' }],
+      [
+        'null geojson',
+        { place_id: 9004, lat: '47.6', lon: '-122.3', display_name: 'Null Geo', geojson: null },
+      ],
+      [
+        'malformed geojson',
+        {
+          place_id: 9005,
+          lat: '47.6',
+          lon: '-122.3',
+          display_name: 'Bad Geo',
+          geojson: { type: 'Point', coordinates: [] },
+        },
+      ],
+    ])('omits distanceMeters (no center fallback) when upstream sends %s', async (_label, body) => {
+      mockFetch.mockImplementation(async () => new Response(JSON.stringify(body), { status: 200 }));
+      const ctx = createMockContext({ tenantId: `rev-miss-${body.place_id}` });
+      const place = await service.reverse({ lat: 47.6205, lon: -122.3493 }, ctx);
+      expect('error' in place).toBe(false);
+      if (!('error' in place)) {
+        expect(Object.hasOwn(place, 'distanceMeters')).toBe(false);
+        expect(Object.hasOwn(place, 'geojson')).toBe(false);
+      }
+    });
+  });
+
+  describe('lookup geometryToleranceMeters forwarding and cache separation (#165)', () => {
+    const polygonGeoJson = {
+      type: 'Polygon',
+      coordinates: [
+        [
+          [-122.4, 47.55],
+          [-122.25, 47.55],
+          [-122.25, 47.7],
+          [-122.4, 47.7],
+          [-122.4, 47.55],
+        ],
+      ],
+    };
+
+    const lookupWire = (geojson: unknown) =>
+      JSON.stringify([
+        {
+          place_id: 237385,
+          osm_type: 'relation',
+          osm_id: 237385,
+          lat: '47.6038321',
+          lon: '-122.3300624',
+          display_name: 'Seattle, King County, Washington, United States',
+          ...(geojson !== undefined ? { geojson } : {}),
+        },
+      ]);
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      service.dispose();
+      vi.useRealTimers();
+    });
+
+    it('sends polygon_geojson=1 and polygon_threshold=0 for geometryToleranceMeters: 0 and keeps geojson', async () => {
+      mockFetch.mockImplementation(
+        async () => new Response(lookupWire(polygonGeoJson), { status: 200 }),
+      );
+      const ctx = createMockContext({ tenantId: 'lkp-zero' });
+      const [place] = await service.lookup(
+        { osm_ids: ['R237385'], geometryToleranceMeters: 0 },
+        ctx,
+      );
+      const url = firstRequestUrl();
+      expect(url.searchParams.get('polygon_geojson')).toBe('1');
+      expect(url.searchParams.get('polygon_threshold')).toBe('0');
+      expect(place?.geojson).toEqual(polygonGeoJson);
+    });
+
+    it.each([
+      [10, String(10 / 111_320)],
+      [100, String(100 / 111_320)],
+      [0.05, String(0.05 / 111_320)],
+    ])(
+      'converts geometryToleranceMeters %s to polygon_threshold=%s (including scientific notation)',
+      async (meters, expectedThreshold) => {
+        mockFetch.mockImplementation(
+          async () => new Response(lookupWire(polygonGeoJson), { status: 200 }),
+        );
+        const ctx = createMockContext({ tenantId: `lkp-${meters}` });
+        const [place] = await service.lookup(
+          { osm_ids: ['R237385'], geometryToleranceMeters: meters },
+          ctx,
+        );
+        const url = firstRequestUrl();
+        expect(url.searchParams.get('polygon_geojson')).toBe('1');
+        expect(url.searchParams.get('polygon_threshold')).toBe(expectedThreshold);
+        expect(place?.geojson).toEqual(polygonGeoJson);
+      },
+    );
+
+    it('omits polygon params and strips geojson when geometryToleranceMeters is undefined', async () => {
+      mockFetch.mockImplementation(
+        async () => new Response(lookupWire(polygonGeoJson), { status: 200 }),
+      );
+      const ctx = createMockContext({ tenantId: 'lkp-omit' });
+      const [place] = await service.lookup({ osm_ids: ['R237385'] }, ctx);
+      const url = firstRequestUrl();
+      expect(url.searchParams.has('polygon_geojson')).toBe(false);
+      expect(url.searchParams.has('polygon_threshold')).toBe(false);
+      expect(Object.hasOwn(place!, 'geojson')).toBe(false);
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['null', null],
+      ['array', [1, 2]],
+      ['string', 'Polygon'],
+      ['number', 123],
+    ])(
+      'omits geojson when geometryToleranceMeters is set and upstream returns %s',
+      async (_label, bad) => {
+        mockFetch.mockImplementation(async () => new Response(lookupWire(bad), { status: 200 }));
+        const ctx = createMockContext({ tenantId: `lkp-bad-${_label}` });
+        const [place] = await service.lookup(
+          { osm_ids: ['R237385'], geometryToleranceMeters: 10 },
+          ctx,
+        );
+        expect(Object.hasOwn(place!, 'geojson')).toBe(false);
+      },
+    );
+
+    it('separates cache entries across omitted, 0, 10, and 100 tolerances and hits cache on repeats', async () => {
+      mockFetch.mockImplementation(
+        async () => new Response(lookupWire(polygonGeoJson), { status: 200 }),
+      );
+      const ctx = createMockContext({ tenantId: 'lkp-cache-sep' });
+      const tolerances: Array<number | undefined> = [undefined, 0, 10, 100];
+
+      for (const [index, tol] of tolerances.entries()) {
+        const req = service.lookup(
+          { osm_ids: ['R237385'], ...(tol !== undefined ? { geometryToleranceMeters: tol } : {}) },
+          ctx,
+        );
+        if (index > 0) await vi.advanceTimersByTimeAsync(MIN_REQUEST_INTERVAL_MS);
+        const [place] = await req;
+        expect(mockFetch).toHaveBeenCalledTimes(index + 1);
+        expect(Object.hasOwn(place!, 'geojson')).toBe(tol !== undefined);
+      }
+
+      // Re-running every tolerance hits cache with 0 new upstream requests.
+      for (const tol of tolerances) {
+        const [place] = await service.lookup(
+          { osm_ids: ['R237385'], ...(tol !== undefined ? { geometryToleranceMeters: tol } : {}) },
+          ctx,
+        );
+        expect(Object.hasOwn(place!, 'geojson')).toBe(tol !== undefined);
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(4);
+    });
+  });
+
   /**
    * #134: Nominatim reads an `accept-language` part only when it is letters, `_`, and `-`, and
    * looks the tag up as `name:<tag>` case-sensitively, so `EN` and `es-419` came back in the
@@ -937,7 +1397,7 @@ describe('isTransientNominatimError', () => {
     it('returns true for HTTP 429 carrying a Retry-After hint, so withRetry honors the wait', () => {
       const err = new McpError(JsonRpcErrorCode.RateLimited, 'Fetch failed. Status: 429', {
         status: 429,
-        retryAfter: '5',
+        retryAfter: 5,
         errorSource: 'FetchHttpError',
       });
       expect(isTransientNominatimError(err)).toBe(true);

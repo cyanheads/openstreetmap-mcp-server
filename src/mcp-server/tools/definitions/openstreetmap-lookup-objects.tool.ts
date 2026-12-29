@@ -5,10 +5,10 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline as escapeMarkdownText } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline as escapeMarkdownText, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { failNominatimRequest, nominatimErrors } from '@/services/nominatim/nominatim-error.js';
 import { getNominatimService } from '@/services/nominatim/nominatim-service.js';
-import { appendPlaceLines } from './openstreetmap-format.js';
+import { appendPlaceLines, nonEmptyStringMap } from './openstreetmap-format.js';
 import {
   languageNotice,
   nominatimAddressTypeEntry,
@@ -21,7 +21,7 @@ import {
   OSM_REF_PATTERN,
   parseOsmRef,
 } from './openstreetmap-osm-ids.js';
-import { TAG_SELECTION_CAVEAT, tagSelectionCaveatOnExtratags } from './openstreetmap-tag-caveat.js';
+import { TAG_SELECTION_CAVEAT, tagSelectionCaveatOnDetails } from './openstreetmap-tag-caveat.js';
 
 const ATTRIBUTION = 'Data © OpenStreetMap contributors, ODbL 1.0';
 
@@ -49,7 +49,20 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
       .boolean()
       .default(false)
       .describe(
-        "Include each looked-up object's extra OSM tags — contact and metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). An absent tag describes that object, not OpenStreetMap.",
+        "Include each object's extra OSM tags — contact/metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Omits alternate names/codes (use namedetails), address/primary tags (returned in their own fields), and keys Nominatim drops at import; use openstreetmap_query_raw for the full OSM tag set.",
+      ),
+    namedetails: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include alternate names, translations, and reference codes (alt_name, official_name, name:*, ref, iata, icao, ISO3166-2) that Nominatim separates from extratags. Can be large for major places (hundreds of translations).',
+      ),
+    geometry_tolerance_meters: z
+      .number()
+      .min(0)
+      .optional()
+      .describe(
+        "Return each object's geometry as GeoJSON, simplified to this tolerance in meters: 10 keeps a city's area within about 0.1%, 100 suits a county or state, 0 is full detail. Applies to every ID in the batch; omit for no geometry. A detailed boundary can exceed 100 KB.",
       ),
     language: nominatimLanguageInput,
   }),
@@ -86,7 +99,19 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
               .record(z.string(), z.string())
               .optional()
               .describe(
-                'Extra OSM tags this object carries — contact and metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Present only when extratags was requested; an absent tag describes this object, not OpenStreetMap.',
+                'Extra OSM tags Nominatim imported — contact/metadata (phone, website, opening_hours, wikidata) and physical attributes (surface, tracktype, sac_scale, ele, access). Present only when requested and non-empty; omits alternate names/codes (namedetails), address/primary tags (in their own fields), and unimported keys — use openstreetmap_query_raw for the full OSM tag set.',
+              ),
+            namedetails: z
+              .record(z.string(), z.string())
+              .optional()
+              .describe(
+                'Alternate names, translations, and reference codes (alt_name, official_name, name:*, ref, iata, icao, ISO3166-2). Present only when namedetails was requested and non-empty; omits address/primary tags, extratags, and unimported keys — use openstreetmap_query_raw for the full OSM tag set.',
+              ),
+            geometry: z
+              .record(z.string(), z.unknown())
+              .optional()
+              .describe(
+                'GeoJSON geometry object (Point, MultiPoint, LineString, MultiLineString, Polygon, MultiPolygon, or GeometryCollection) simplified to geometry_tolerance_meters. Present only when geometry_tolerance_meters was set and Nominatim returned a geometry object.',
               ),
           })
           .describe('Address details for a single OSM ID lookup result.'),
@@ -110,8 +135,9 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
   }),
 
   // Agent-facing context: what a non-empty not_found means and how to check it, and, on
-  // calls that requested extratags, the disclosure that tags decorate the looked-up objects
-  // but never select them. Reaches structuredContent and content[] alike.
+  // calls that requested extratags or namedetails, the disclosure that tags decorate the
+  // looked-up objects rather than selecting them and are only a subset of their OSM tags.
+  // Reaches structuredContent and content[] alike.
   enrichment: {
     languageNotice,
     notice: z
@@ -120,7 +146,7 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
       .describe(
         'Present when IDs were deferred or not_found is non-empty: the deferral first, then what not_found means and the openstreetmap_query_raw query and limit that return whichever of those IDs exist. Absent otherwise.',
       ),
-    tagSelectionCaveat: tagSelectionCaveatOnExtratags,
+    tagSelectionCaveat: tagSelectionCaveatOnDetails,
   },
 
   // #63: without a label the caveat rendered under its raw camelCase key. The label
@@ -184,7 +210,11 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
         {
           osm_ids: ids,
           extratags: input.extratags,
+          namedetails: input.namedetails,
           ...(input.language?.trim() ? { language: input.language } : {}),
+          ...(input.geometry_tolerance_meters !== undefined
+            ? { geometryToleranceMeters: input.geometry_tolerance_meters }
+            : {}),
         },
         ctx,
       )
@@ -220,26 +250,41 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
       .join(' ');
     if (notice) ctx.enrich.notice(notice);
 
-    // Only when tags were asked for — the caveat qualifies extratags, so a response
-    // carrying none has nothing for it to qualify.
-    if (input.extratags) ctx.enrich({ tagSelectionCaveat: TAG_SELECTION_CAVEAT });
+    // Only when tags or name details were asked for — the caveat qualifies those maps, so a
+    // default call carrying neither has nothing for it to qualify.
+    if (input.extratags || input.namedetails) {
+      ctx.enrich({ tagSelectionCaveat: TAG_SELECTION_CAVEAT });
+    }
 
     return {
-      results: results.map((r) => ({
-        place_id: r.place_id,
-        ...(r.osm_type ? { osm_type: r.osm_type } : {}),
-        ...(r.osm_id !== undefined ? { osm_id: r.osm_id } : {}),
-        lat: r.lat,
-        lon: r.lon,
-        display_name: r.display_name,
-        ...(r.name ? { name: r.name } : {}),
-        ...(r.category ? { category: r.category } : {}),
-        ...(r.type ? { type: r.type } : {}),
-        ...nominatimAddressTypeEntry(r.addresstype),
-        ...(r.address ? { address: r.address } : {}),
-        ...(r.boundingbox ? { boundingbox: r.boundingbox } : {}),
-        ...(r.extratags ? { extratags: r.extratags } : {}),
-      })),
+      results: results.map((r) => {
+        const extratags = nonEmptyStringMap(r.extratags);
+        const namedetails = input.namedetails ? nonEmptyStringMap(r.namedetails) : undefined;
+        const geometry =
+          input.geometry_tolerance_meters !== undefined &&
+          typeof r.geojson === 'object' &&
+          r.geojson !== null &&
+          !Array.isArray(r.geojson)
+            ? r.geojson
+            : undefined;
+        return {
+          place_id: r.place_id,
+          ...(r.osm_type ? { osm_type: r.osm_type } : {}),
+          ...(r.osm_id !== undefined ? { osm_id: r.osm_id } : {}),
+          lat: r.lat,
+          lon: r.lon,
+          display_name: r.display_name,
+          ...(r.name ? { name: r.name } : {}),
+          ...(r.category ? { category: r.category } : {}),
+          ...(r.type ? { type: r.type } : {}),
+          ...nominatimAddressTypeEntry(r.addresstype),
+          ...(r.address ? { address: r.address } : {}),
+          ...(r.boundingbox ? { boundingbox: r.boundingbox } : {}),
+          ...(extratags ? { extratags } : {}),
+          ...(namedetails ? { namedetails } : {}),
+          ...(geometry ? { geometry } : {}),
+        };
+      }),
       not_found: notFound,
       ...(deferredIds.length > 0 ? { deferred_ids: deferredIds } : {}),
       total: results.length,
@@ -261,6 +306,9 @@ export const openstreetmapLookupObjects = tool('openstreetmap_lookup_objects', {
       lines.push(`**Coordinates:** ${r.lat}, ${r.lon}`);
       lines.push(`**Place ID:** ${r.place_id}`);
       appendPlaceLines(lines, r);
+      if (r.geometry !== undefined) {
+        lines.push(`**Geometry:** ${markdown().inlineCode(JSON.stringify(r.geometry)).build()}`);
+      }
       lines.push('');
     }
     if (result.not_found.length > 0) {
