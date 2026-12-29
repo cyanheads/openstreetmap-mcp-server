@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.7](changelog/0.7.x/0.7.7.md) — 2026-12-29
+
+Overpass queries flag crossing features under within, add opt-in edit metadata, accept blank filter values and enums, and improve tag/place guidance; Nominatim tools add namedetails, reverse distance, lookup GeoJSON outlines, and category/ref search hints.
+
 ## [0.7.6](changelog/0.7.x/0.7.6.md) — 2026-12-23
 
 Overpass queries gain snapshot and area freshness metadata, wildcard key existence, broader tag values, folded name hints, and relation-area notices, while Nominatim infers Chinese script fallbacks for regional tags.

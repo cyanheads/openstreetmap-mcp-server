@@ -1,6 +1,6 @@
 # openstreetmap-mcp-server - Directory Structure
 
-Generated on: 2026-12-24 02:30:05
+Generated on: 2026-12-29 16:14:40
 
 ```text
 openstreetmap-mcp-server/
@@ -139,7 +139,6 @@ openstreetmap-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -181,16 +180,18 @@ openstreetmap-mcp-server/
 │   │   │   ├── nominatim-error.ts
 │   │   │   ├── nominatim-service.ts
 │   │   │   └── types.ts
-│   │   └── overpass/
-│   │       ├── overpass-error.ts
-│   │       ├── overpass-ql.ts
-│   │       ├── overpass-service.ts
-│   │       └── types.ts
+│   │   ├── overpass/
+│   │   │   ├── overpass-error.ts
+│   │   │   ├── overpass-ql.ts
+│   │   │   ├── overpass-service.ts
+│   │   │   └── types.ts
+│   │   └── geo-distance.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── helpers/
+│   │   ├── content.ts
 │   │   ├── handler-error.ts
 │   │   ├── markdown.ts
 │   │   └── name-hint.ts
@@ -204,21 +205,22 @@ openstreetmap-mcp-server/
 │   │   ├── nominatim/
 │   │   │   ├── nominatim-retry.test.ts
 │   │   │   └── nominatim-service.test.ts
-│   │   └── overpass/
-│   │       ├── fixtures/
-│   │       │   ├── discovery-park-contained-nearby-live.json
-│   │       │   ├── discovery-park-nearby-live.json
-│   │       │   ├── discovery-park-nearby.json
-│   │       │   ├── fiji-islands-crossing-bbox-live.json
-│   │       │   ├── overpass-id-query-400.json
-│   │       │   ├── overpass-no-attic-remark.json
-│   │       │   ├── rainier-peaks-within-live.json
-│   │       │   └── space-needle-boundaries-nearby-live.json
-│   │       ├── haversine.test.ts
-│   │       ├── normalize-elements.test.ts
-│   │       ├── overpass-error.test.ts
-│   │       ├── overpass-ql.test.ts
-│   │       └── overpass-service.test.ts
+│   │   ├── overpass/
+│   │   │   ├── fixtures/
+│   │   │   │   ├── discovery-park-contained-nearby-live.json
+│   │   │   │   ├── discovery-park-nearby-live.json
+│   │   │   │   ├── discovery-park-nearby.json
+│   │   │   │   ├── fiji-islands-crossing-bbox-live.json
+│   │   │   │   ├── overpass-id-query-400.json
+│   │   │   │   ├── overpass-no-attic-remark.json
+│   │   │   │   ├── rainier-peaks-within-live.json
+│   │   │   │   └── space-needle-boundaries-nearby-live.json
+│   │   │   ├── haversine.test.ts
+│   │   │   ├── normalize-elements.test.ts
+│   │   │   ├── overpass-error.test.ts
+│   │   │   ├── overpass-ql.test.ts
+│   │   │   └── overpass-service.test.ts
+│   │   └── geo-distance.test.ts
 │   ├── tools/
 │   │   ├── openstreetmap-amenity-strays.test.ts
 │   │   ├── openstreetmap-coordinate-numbers.tool.test.ts
