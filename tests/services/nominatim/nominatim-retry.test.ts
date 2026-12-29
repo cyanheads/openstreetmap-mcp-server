@@ -372,7 +372,7 @@ describe('NominatimService call budget (#121)', () => {
 
     const err = state.error as McpError;
     expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(err.data).toMatchObject({ status: 429, retryAfter: '30' });
+    expect(err.data).toMatchObject({ status: 429, retryAfter: 30 });
     expect(err.data).not.toHaveProperty('reason');
     expect(err.message).not.toContain('failed after');
     expect(mockFetch).toHaveBeenCalledTimes(2);
